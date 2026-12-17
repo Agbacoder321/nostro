@@ -610,5 +610,24 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
   (s) => [
     `ALTER TABLE ${s}.events DROP CHECK events_type_check`,
     `ALTER TABLE ${s}.events ADD CONSTRAINT events_type_check CHECK (type IN (${EVENT_TYPES}))`,
+  ],  // Numbered export batches. Each mark from `exports` becomes batch 0.
+  (s) => [
+    `CREATE TABLE IF NOT EXISTS ${s}.export_batches (
+       tenant_id   ${T} NOT NULL,
+       destination ${T} NOT NULL,
+       number      INT NOT NULL,
+       format      ${T} NOT NULL,
+       first_seq   BIGINT NOT NULL,
+       last_seq    BIGINT NOT NULL,
+       entity_id   ${T},
+       line_count  INT NOT NULL,
+       totals      LONGTEXT NOT NULL,
+       checksum    ${T} NOT NULL,
+       created_at  ${TIME} NOT NULL,
+       PRIMARY KEY (tenant_id, destination, number)
+     )${ENGINE}`,
+    `INSERT IGNORE INTO ${s}.export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+       SELECT tenant_id, destination, 0, '', 1, last_seq, NULL, 0, '{}', '', last_exported_at FROM ${s}.exports`,
   ],
+
 ]

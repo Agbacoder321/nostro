@@ -4,6 +4,8 @@ import type { Pool, PoolConnection } from 'mysql2/promise'
 import type { ResultSetHeader, RowDataPacket } from 'mysql2'
 import { EventHistoryPrunedError } from '@nostro-labs/nostro'
 import type {
+  ExportBatch,
+  NewExportBatch,
   AccountEntity,
   AccountEntityQuery,
   AccountOpening,
@@ -1711,34 +1713,49 @@ export class MysqlStore extends MysqlReader implements MigratableStore {
     this.now = options.now ?? (() => new Date())
   }
 
+
+
+
   async exportGetMark(tenantId: string, destination: string): Promise<string | null> {
-    const [row] = await this.run<{ last_seq: string | null }>(
-      `SELECT last_seq FROM ${this.s}.exports WHERE tenant_id = ? AND destination = ?`,
+    const [row] = await this.run<{ last_seq: string | number | null }>(
+      `SELECT last_seq FROM ${this.s}.export_batches WHERE tenant_id = ? AND destination = ? ORDER BY number DESC LIMIT 1`,
       [tenantId, destination],
     )
-    return row?.last_seq ?? null
+    return row?.last_seq == null ? null : String(row.last_seq)
   }
 
   async exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void> {
-    await this.run(
-      `INSERT INTO ${this.s}.exports (tenant_id, destination, last_seq, last_exported_at, control_totals, checksum)
-       VALUES (?, ?, ?, UTC_TIMESTAMP(6), '{}', '')
-       ON DUPLICATE KEY UPDATE last_seq = VALUES(last_seq), last_exported_at = UTC_TIMESTAMP(6)`,
-      [tenantId, destination, lastSeq],
-    )
+    const last = (await this.exportListBatches(tenantId, destination)).at(-1)
+    await this.exportClaimBatch({
+      tenantId, destination, number: last === undefined ? 1 : last.number + 1, format: '',
+      firstSeq: (last?.lastSeq ?? 0) + 1, lastSeq, entityId: null, lineCount: 0, totals: {}, checksum: '',
+    })
   }
 
-  async exportListBatches(tenantId: string): Promise<readonly { readonly destination: string; readonly last_seq: number; readonly last_exported_at: number; readonly control_totals: string; readonly checksum: string }[]> {
-    const rows = await this.run<{ destination: string; last_seq: number; last_exported_at: Date | number; control_totals: string | null; checksum: string }>(
-      `SELECT destination, last_seq, last_exported_at, control_totals, checksum FROM ${this.s}.exports WHERE tenant_id = ?`,
-      [tenantId],
+  async exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null> {
+    const now = this.now()
+    // The primary key on (tenant, destination, number) is the compare-and-set.
+    const result = await this.exec(
+      `INSERT IGNORE INTO ${this.s}.export_batches
+         (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [batch.tenantId, batch.destination, batch.number, batch.format, batch.firstSeq, batch.lastSeq,
+        batch.entityId, batch.lineCount, JSON.stringify(batch.totals), batch.checksum, now],
+    )
+    if (result.affectedRows === 0) return null
+    const { tenantId: _tenant, ...rest } = batch
+    return { ...rest, totals: { ...batch.totals }, createdAt: now }
+  }
+
+  async exportListBatches(tenantId: string, destination?: string): Promise<readonly ExportBatch[]> {
+    const rows = await this.run<{ destination: string; number: number; format: string; first_seq: number | string; last_seq: number | string; entity_id: string | null; line_count: number; totals: string; checksum: string; created_at: Date }>(
+      `SELECT * FROM ${this.s}.export_batches WHERE tenant_id = ?${destination === undefined ? '' : ' AND destination = ?'} ORDER BY destination, number`,
+      destination === undefined ? [tenantId] : [tenantId, destination],
     )
     return rows.map((r) => ({
-      destination: r.destination,
-      last_seq: Number(r.last_seq),
-      last_exported_at: Number(r.last_exported_at),
-      control_totals: r.control_totals ?? '{}',
-      checksum: r.checksum,
+      destination: r.destination, number: Number(r.number), format: r.format, firstSeq: Number(r.first_seq),
+      lastSeq: Number(r.last_seq), entityId: r.entity_id, lineCount: Number(r.line_count),
+      totals: JSON.parse(r.totals) as Record<string, string>, checksum: r.checksum, createdAt: new Date(r.created_at),
     }))
   }
 

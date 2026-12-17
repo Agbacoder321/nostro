@@ -18,6 +18,8 @@ import pg from 'pg'
 import type { Pool, PoolClient, QueryResultRow } from 'pg'
 import { EventHistoryPrunedError } from '@nostro-labs/nostro'
 import type {
+  ExportBatch,
+  NewExportBatch,
   AccountEntity,
   AccountEntityQuery,
   AccountOpening,
@@ -1724,44 +1726,59 @@ class PgTx extends PgReader implements StoreTx {
 }
 
 export class PostgresStore extends PgReader implements MigratableStore {
+
+
+
   async exportGetMark(tenantId: string, destination: string): Promise<string | null> {
     const [row] = await this.run<{ last_seq: string | null }>(
-      `SELECT last_seq FROM ${this.s}.exports WHERE tenant_id = $1 AND destination = $2`,
+      `SELECT last_seq FROM ${this.s}.export_batches WHERE tenant_id = $1 AND destination = $2 ORDER BY number DESC LIMIT 1`,
       [tenantId, destination],
     )
-    return row?.last_seq ?? null
+    return row?.last_seq == null ? null : String(row.last_seq)
   }
 
   async exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void> {
-    // A read outside a transaction runs read-only under row-level security, so this needs one.
-    await this.transaction(tenantId, async (tx) => {
-      await (tx as unknown as { readonly run: Run }).run(
-        `INSERT INTO ${this.s}.exports (tenant_id, destination, last_seq, last_exported_at, control_totals, checksum)
-         VALUES ($1, $2, $3, now(), '{}', '')
-         ON CONFLICT (tenant_id, destination) DO UPDATE SET last_seq = $3, last_exported_at = now()`,
-        [tenantId, destination, lastSeq],
-      )
+    const last = (await this.exportListBatches(tenantId, destination)).at(-1)
+    await this.exportClaimBatch({
+      tenantId, destination, number: last === undefined ? 1 : last.number + 1, format: '',
+      firstSeq: (last?.lastSeq ?? 0) + 1, lastSeq, entityId: null, lineCount: 0, totals: {}, checksum: '',
     })
   }
 
+  async exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null> {
+    // A read outside a transaction runs read-only under row-level security, so this needs one.
+    const rows = await this.transaction(batch.tenantId, async (tx) =>
+      (tx as unknown as { readonly run: Run }).run<{ created_at: Date }>(
+        `INSERT INTO ${this.s}.export_batches
+           (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (tenant_id, destination, number) DO NOTHING RETURNING created_at`,
+        [batch.tenantId, batch.destination, batch.number, batch.format, batch.firstSeq, batch.lastSeq,
+          batch.entityId, batch.lineCount, JSON.stringify(batch.totals), batch.checksum, this.now()],
+      ),
+    )
+    if (rows.length === 0) return null
+    const { tenantId: _tenant, ...rest } = batch
+    return { ...rest, totals: { ...batch.totals }, createdAt: new Date(rows[0]!.created_at) }
+  }
+
+  async exportListBatches(tenantId: string, destination?: string): Promise<readonly ExportBatch[]> {
+    const rows = await this.run<{ destination: string; number: string; format: string; first_seq: string; last_seq: string; entity_id: string | null; line_count: string; totals: string | Record<string, string>; checksum: string; created_at: Date }>(
+      `SELECT * FROM ${this.s}.export_batches WHERE tenant_id = $1${destination === undefined ? '' : ' AND destination = $2'} ORDER BY destination, number`,
+      destination === undefined ? [tenantId] : [tenantId, destination],
+    )
+    return rows.map((r) => ({
+      destination: r.destination, number: Number(r.number), format: r.format, firstSeq: Number(r.first_seq),
+      lastSeq: Number(r.last_seq), entityId: r.entity_id, lineCount: Number(r.line_count),
+      totals: typeof r.totals === 'string' ? JSON.parse(r.totals) as Record<string, string> : r.totals,
+      checksum: r.checksum, createdAt: new Date(r.created_at),
+    }))
+  }
 
   async postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void> {
     await this.transaction(tx => tx.postAccrualExpectation(expectationId, tenantId, direction, amount, reference))
   }
 
-  async exportListBatches(tenantId: string): Promise<readonly { readonly destination: string; readonly last_seq: number; readonly last_exported_at: number; readonly control_totals: string; readonly checksum: string }[]> {
-    const rows = await this.run<{ destination: string; last_seq: string; last_exported_at: string; control_totals: string; checksum: string }>(
-      `SELECT destination, last_seq, last_exported_at, control_totals, checksum FROM ${this.s}.exports WHERE tenant_id = $1`,
-      [tenantId],
-    )
-    return rows.map(r => ({
-      destination: r.destination,
-      last_seq: Number(r.last_seq),
-      last_exported_at: Number(r.last_exported_at),
-      control_totals: r.control_totals,
-      checksum: r.checksum,
-    }))
-  }
   private readonly pool: Pool
   private readonly ownsPool: boolean
   private readonly schema: string

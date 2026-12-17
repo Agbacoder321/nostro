@@ -66,6 +66,7 @@ import type {
   RefundLink,
   RefundQuery,
   ExportBatch,
+  NewExportBatch,
   AllocationQuery,
   ExceptionQuery,
   ExpectationQuery,
@@ -1392,19 +1393,38 @@ export class MemoryStore extends MemoryReader implements Store {
     await this.transaction(tx => tx.postAccrualExpectation(expectationId, tenantId, direction, amount, reference))
   }
 
-  private readonly exportMarks = new Map<string, ExportBatch>()
+  private readonly exportBatches = new Map<string, ExportBatch[]>()
 
   async exportGetMark(tenantId: string, destination: string): Promise<string | null> {
-    const mark = this.exportMarks.get(key(tenantId, destination))
-    return mark ? String(mark.last_seq) : null
+    const list = this.exportBatches.get(key(tenantId, destination)) ?? []
+    return list.length === 0 ? null : String(list[list.length - 1]!.lastSeq)
   }
 
   async exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void> {
-    this.exportMarks.set(key(tenantId, destination), { destination, last_seq: lastSeq, last_exported_at: this.now().getTime(), control_totals: '{}', checksum: '' })
+    const list = this.exportBatches.get(key(tenantId, destination)) ?? []
+    const last = list[list.length - 1]
+    await this.exportClaimBatch({
+      tenantId, destination, number: last === undefined ? 1 : last.number + 1, format: '',
+      firstSeq: (last?.lastSeq ?? 0) + 1, lastSeq, entityId: null, lineCount: 0, totals: {}, checksum: '',
+    })
   }
 
-  async exportListBatches(tenantId: string): Promise<ExportBatch[]> {
-    return [...this.exportMarks.entries()].filter(([k]) => JSON.parse(k)[0] === tenantId).map(([, v]) => ({ ...v }))
+  async exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null> {
+    const k = key(batch.tenantId, batch.destination)
+    const list = this.exportBatches.get(k) ?? []
+    if (list.some((b) => b.number === batch.number)) return null
+    const { tenantId: _tenant, ...rest } = batch
+    const stored: ExportBatch = { ...rest, totals: { ...batch.totals }, createdAt: this.now() }
+    this.exportBatches.set(k, [...list, stored].sort((a, b) => a.number - b.number))
+    return { ...stored, totals: { ...stored.totals } }
+  }
+
+  async exportListBatches(tenantId: string, destination?: string): Promise<ExportBatch[]> {
+    return [...this.exportBatches.entries()]
+      .filter(([k]) => { const [t, d] = JSON.parse(k) as [string, string]; return t === tenantId && (destination === undefined || d === destination) })
+      .flatMap(([, list]) => list)
+      .sort((a, b) => a.destination.localeCompare(b.destination) || a.number - b.number)
+      .map((b) => ({ ...b, totals: { ...b.totals } }))
   }
 
   protected snapshot(): State {
