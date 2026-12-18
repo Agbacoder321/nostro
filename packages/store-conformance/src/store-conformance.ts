@@ -1673,9 +1673,27 @@ export function describeStoreConformance(
         await store.exportSetMark(T2, 'xero', 1)
         expect(await store.exportGetMark(T, 'xero')).toBe('9')
         expect(await store.exportGetMark(T2, 'xero')).toBe('1')
-        const batches = [...(await store.exportListBatches(T))].sort((x, y) => x.destination.localeCompare(y.destination))
-        expect(batches.map((x) => [x.destination, x.last_seq])).toEqual([['qbo', 3], ['xero', 9]])
-        for (const x of batches) expect(Math.abs(x.last_exported_at - Date.now())).toBeLessThan(3_600_000)
+        const batches = await store.exportListBatches(T)
+        expect(batches.map((x) => [x.destination, x.number, x.firstSeq, x.lastSeq])).toEqual([
+          ['qbo', 1, 1, 3], ['xero', 1, 1, 7], ['xero', 2, 8, 9],
+        ])
+        for (const x of batches) expect(Math.abs(x.createdAt.getTime() - Date.now())).toBeLessThan(3_600_000)
+      })
+
+      it('claims each batch number once, so racing exports never share an entry', async () => {
+        const batch = (number: number, lastSeq: number, checksum: string) => ({
+          tenantId: T, destination: 'race', number, format: 'csv', firstSeq: 1, lastSeq, entityId: 'alpha',
+          lineCount: 4, totals: { 'USDC:GA5Z': '12.5000000' }, checksum,
+        })
+        const results = await Promise.all([1, 2, 3, 4, 5].map((i) => store.exportClaimBatch(batch(1, 10 + i, `c${i}`))))
+        const winners = results.filter((r) => r !== null)
+        expect(winners).toHaveLength(1)
+        const [listed] = await store.exportListBatches(T, 'race')
+        expect(listed).toMatchObject({ number: 1, format: 'csv', firstSeq: 1, entityId: 'alpha', lineCount: 4,
+          totals: { 'USDC:GA5Z': '12.5000000' }, lastSeq: winners[0]!.lastSeq, checksum: winners[0]!.checksum })
+        expect(await store.exportGetMark(T, 'race')).toBe(String(winners[0]!.lastSeq))
+        expect(await store.exportClaimBatch(batch(2, 20, 'next'))).not.toBeNull()
+        expect(await store.exportListBatches(T2, 'race')).toEqual([])
       })
 
       it('posts an expectation accrual once, and only one that matches it', async () => {

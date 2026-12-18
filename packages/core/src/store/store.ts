@@ -450,20 +450,45 @@ export interface Store extends StoreReader {
    */
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>
   close(): Promise<void>
-  exportListBatches(tenantId: string): Promise<readonly ExportBatch[]>
+  /** The last journal seq exported to this destination: the newest batch's `lastSeq`, or null. */
   exportGetMark(tenantId: string, destination: string): Promise<string | null>
+  /**
+   * Record a batch through `lastSeq` without its contents. Prefer `exportClaimBatch`;
+   * this one is kept for callers that only track a mark.
+   */
   exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void>
-  exportListBatches(tenantId: string): Promise<readonly ExportBatch[]>
+  /**
+   * Claim the next batch for a destination, in one statement: it succeeds only
+   * if no batch with this number exists, so of two exports that read the same
+   * last batch, exactly one claims the next. Returns null for the loser.
+   */
+  exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null>
+  /** Batches oldest first, by destination then number. */
+  exportListBatches(tenantId: string, destination?: string): Promise<readonly ExportBatch[]>
   accrualGetMode(tenantId: string): Promise<boolean>
   postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void>
 }
 
+/** One numbered export to a destination: the journal entries `firstSeq`..`lastSeq`. */
 export interface ExportBatch {
   readonly destination: string
-  readonly last_seq: number
-  readonly last_exported_at: number
-  control_totals: string
-  checksum: string
+  /** 0 for a mark carried over from before batches; then 1, 2, ... */
+  readonly number: number
+  /** csv, quickbooks, xero or beancount; '' for batch 0 and marks without a file. */
+  readonly format: string
+  readonly firstSeq: number
+  readonly lastSeq: number
+  readonly entityId: string | null
+  readonly lineCount: number
+  /** Debit totals per asset id, as exact decimal strings. */
+  readonly totals: Readonly<Record<string, string>>
+  /** SHA-256 (hex) of the file as written; '' when there was no file. */
+  readonly checksum: string
+  readonly createdAt: Date
+}
+
+export interface NewExportBatch extends Omit<ExportBatch, 'createdAt'> {
+  readonly tenantId: string
 }
 
 /** Where a database's schema is, against where this store would take it. */

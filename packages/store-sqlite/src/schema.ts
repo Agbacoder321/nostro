@@ -862,5 +862,26 @@ PRIMARY KEY (tenant_id, destination)
     UPDATE sqlite_sequence
        SET seq = max(seq, (SELECT coalesce(max(pruned_through), 0) FROM event_prune_state))
      WHERE name = 'events';
+  `,  // Numbered export batches. Each mark from `exports` becomes batch 0.
+  `
+    CREATE TABLE IF NOT EXISTS export_batches (
+      tenant_id   TEXT NOT NULL,
+      destination TEXT NOT NULL,
+      number      INTEGER NOT NULL CHECK (number >= 0),
+      format      TEXT NOT NULL,
+      first_seq   INTEGER NOT NULL,
+      last_seq    INTEGER NOT NULL,
+      entity_id   TEXT,
+      line_count  INTEGER NOT NULL,
+      totals      TEXT NOT NULL CHECK (json_valid(totals)),
+      checksum    TEXT NOT NULL,
+      created_at  INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, destination, number)
+    ) WITHOUT ROWID;
+    INSERT INTO export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+      SELECT tenant_id, destination, 0, '', 1, last_seq, NULL, 0, '{}', '',
+             CASE WHEN last_exported_at < 100000000000 THEN last_exported_at * 1000 ELSE last_exported_at END
+        FROM exports;
   `,
+
 ]

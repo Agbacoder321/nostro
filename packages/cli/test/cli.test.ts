@@ -193,20 +193,39 @@ describe('nostro export formats', () => {
       const run = await nostro(cwd, argv, { fetch: h.fetch })
       if (run.code !== 0) throw new Error(run.stderr)
     }
+    // The documented command: a G address.
     const run = await nostro(cwd, [
       'export', '--format', 'ofx',
-      '--account', `assets:stellar:testnet:${A}`,
+      '--account', A,
       '--asset', 'native',
       '--currency', 'USD',
       '--from', '2000-01-01', '--to', '2100-01-01',
     ])
     expect(run).toMatchObject({ code: 0, stderr: '' })
-    expect(run.stdout.startsWith('OFXHEADER:100\r\nDATA:OFXSGML\r\nVERSION:202\r\n')).toBe(true)
-    expect(run.stdout).toContain('<CURDEF>USD\r\n')
-    expect(run.stdout).toContain(`<ACCTID>assets:stellar:testnet:${A}\r\n`)
-    expect(run.stdout).toContain('<TRNTYPE>CREDIT\r\n')
-    expect(run.stdout).toContain('<TRNTYPE>DEBIT\r\n')
-    expect(run.stdout).toContain('<LEDGERBAL>\r\n')
+    expect(run.stdout.startsWith('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\r\n<?OFX OFXHEADER="200" VERSION="220"')).toBe(true)
+    expect(run.stdout).toContain('<CURDEF>USD</CURDEF>')
+    const acctId = /<ACCTID>([^<]*)<\/ACCTID>/.exec(run.stdout)![1]!
+    expect(acctId.length).toBeLessThanOrEqual(22)
+    expect(acctId.startsWith(A.slice(-8))).toBe(true)
+    const amounts = [...run.stdout.matchAll(/<TRNAMT>([^<]*)<\/TRNAMT>/g)].map((m) => BigInt(m[1]!.replace('.', '')))
+    expect(amounts.length).toBeGreaterThan(1)
+    expect(run.stdout).toContain('<TRNTYPE>CREDIT</TRNTYPE>')
+    expect(run.stdout).toContain('<TRNTYPE>DEBIT</TRNTYPE>')
+    const closing = BigInt(/<BALAMT>([^<]*)<\/BALAMT>/.exec(run.stdout)![1]!.replace('.', ''))
+    expect(closing).toBe(amounts.reduce((sum, a) => sum + a, 0n))
+    // The ledger code still works and gives the same lines.
+    const byCode = await nostro(cwd, [
+      'export', '--format', 'ofx', '--account', `assets:stellar:testnet:${A}`, '--asset', 'native', '--currency', 'USD',
+      '--from', '2000-01-01', '--to', '2100-01-01',
+    ])
+    expect([...byCode.stdout.matchAll(/<FITID>([^<]*)</g)].map((m) => m[1])).toEqual([...run.stdout.matchAll(/<FITID>([^<]*)</g)].map((m) => m[1]))
+    // An unknown wallet is an error, not an empty statement.
+    const unknown = await nostro(cwd, [
+      'export', '--format', 'ofx', '--account', `G${'Q'.repeat(55)}`, '--asset', 'native', '--currency', 'USD',
+      '--from', '2000-01-01', '--to', '2100-01-01',
+    ])
+    expect(unknown.code).toBe(1)
+    expect(unknown.stderr).toContain('no movements and no opening')
   })
 })
 

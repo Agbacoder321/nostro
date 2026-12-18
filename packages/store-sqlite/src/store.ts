@@ -16,6 +16,8 @@ import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { EventHistoryPrunedError } from '@nostro-labs/nostro'
 import type {
+  ExportBatch,
+  NewExportBatch,
   AccountOpening,
   AccountOpeningQuery,
   ApiKeyRow,
@@ -1656,34 +1658,58 @@ const JOURNAL_RULES_MIGRATION = 20
 
 export class SqliteStore extends SqliteReader implements MigratableStore {
   private eventPruneAuthorized = false
+
+
+  private batchRow(r: Row): ExportBatch {
+    return {
+      destination: String(r.destination), number: Number(r.number), format: String(r.format),
+      firstSeq: Number(r.first_seq), lastSeq: Number(r.last_seq), entityId: r.entity_id === null ? null : String(r.entity_id),
+      lineCount: Number(r.line_count), totals: JSON.parse(String(r.totals)) as Record<string, string>,
+      checksum: String(r.checksum), createdAt: new Date(Number(r.created_at)),
+    }
+  }
+
   async exportGetMark(tenantId: string, destination: string): Promise<string | null> {
     const row = this.one(
-      'SELECT last_seq FROM exports WHERE tenant_id = ? AND destination = ?',
+      'SELECT last_seq FROM export_batches WHERE tenant_id = ? AND destination = ? ORDER BY number DESC LIMIT 1',
       [tenantId, destination],
     )
     return row === undefined ? null : String(row.last_seq)
   }
 
   async exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void> {
-    await this.serial(async () => {
-      this.writer.prepare(`INSERT INTO exports (tenant_id,destination,last_seq,last_exported_at,control_totals,checksum)
-        VALUES (?, ?, ?, ?, '{}', '') ON CONFLICT(tenant_id,destination)
-        DO UPDATE SET last_seq=excluded.last_seq,last_exported_at=excluded.last_exported_at`)
-        .run(tenantId, destination, lastSeq, this.now().getTime())
+    const last = (await this.exportListBatches(tenantId, destination)).at(-1)
+    await this.exportClaimBatch({
+      tenantId, destination, number: last === undefined ? 1 : last.number + 1, format: '',
+      firstSeq: (last?.lastSeq ?? 0) + 1, lastSeq, entityId: null, lineCount: 0, totals: {}, checksum: '',
     })
+  }
+
+  async exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null> {
+    const now = this.now().getTime()
+    const changes = await this.serial(async () =>
+      this.writer.prepare(`INSERT INTO export_batches
+        (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant_id, destination, number) DO NOTHING`)
+        .run(batch.tenantId, batch.destination, batch.number, batch.format, batch.firstSeq, batch.lastSeq,
+          batch.entityId, batch.lineCount, JSON.stringify(batch.totals), batch.checksum, now).changes,
+    )
+    if (changes === 0) return null
+    const { tenantId: _tenant, ...rest } = batch
+    return { ...rest, totals: { ...batch.totals }, createdAt: new Date(now) }
+  }
+
+  async exportListBatches(tenantId: string, destination?: string): Promise<readonly ExportBatch[]> {
+    const rows = destination === undefined
+      ? this.all('SELECT * FROM export_batches WHERE tenant_id = ? ORDER BY destination, number', [tenantId])
+      : this.all('SELECT * FROM export_batches WHERE tenant_id = ? AND destination = ? ORDER BY number', [tenantId, destination])
+    return rows.map((r) => this.batchRow(r))
   }
 
   async postAccrualExpectation(expectationId: string, tenantId: string, direction: Direction, amount: Money, reference: string): Promise<void> {
     await this.transaction(tx => tx.postAccrualExpectation(expectationId, tenantId, direction, amount, reference))
   }
 
-  async exportListBatches(tenantId: string): Promise<readonly { readonly destination: string; readonly last_seq: number; readonly last_exported_at: number; readonly control_totals: string; readonly checksum: string }[]> {
-    const rows = this.all(
-      'SELECT destination, last_seq, last_exported_at, control_totals, checksum FROM exports WHERE tenant_id = ?',
-      [tenantId],
-    ) as { destination: string; last_seq: number; last_exported_at: number; control_totals: string; checksum: string }[]
-    return rows
-  }
   private readonly writer: Database.Database
   private readonly reader: Database.Database
   private tail: Promise<unknown> = Promise.resolve()
