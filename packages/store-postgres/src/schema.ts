@@ -7,7 +7,23 @@
  * of values) as a backstop behind the shared rules in `nostro`.
  *
  * Append new migrations; never edit one that has shipped.
+ *
+ * How to add a new value to a closed list (e.g. EXCEPTION_CODES, LINE_ROLES, EVENT_TYPES):
+ * 1. Add the value to the exported constant in `@nostro-labs/nostro`.
+ * 2. Leave existing migrations untouched with their literal lists so their checksums never change.
+ * 3. Append a new migration that updates the CHECK constraint using the imported list from `@nostro-labs/nostro`.
+ * 4. Update `SCHEMA_LISTS` and regenerate `schema-manifest.json`.
  */
+import {
+  DISPOSITIONS as CORE_DISPOSITIONS,
+  EVENT_TYPES as CORE_EVENT_TYPES,
+  EXCEPTION_CODES as CORE_EXCEPTION_CODES,
+  EXPECTATION_STATUSES as CORE_EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS as CORE_JOURNAL_ENTRY_KINDS,
+  LINE_ROLES as CORE_LINE_ROLES,
+  MOVEMENT_KINDS as CORE_MOVEMENT_KINDS,
+  migrationChecksum,
+} from '@nostro-labs/nostro'
 
 const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/
 
@@ -855,5 +871,32 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       ON CONFLICT DO NOTHING;
     ${rlsPolicySql(s, RLS_TENANT_SETTING, ['export_batches'])}
   `,
-
+  // Store SHA-256 checksums on applied migrations.
+  (s) => `
+    ALTER TABLE ${s}.migrations ADD COLUMN IF NOT EXISTS checksum text;
+  `,
 ]
+
+export const SCHEMA_LISTS = {
+  movementKinds: CORE_MOVEMENT_KINDS,
+  dispositions: CORE_DISPOSITIONS,
+  expectationStatuses: CORE_EXPECTATION_STATUSES,
+  exceptionCodes: CORE_EXCEPTION_CODES,
+  lineRoles: CORE_LINE_ROLES,
+  journalEntryKinds: CORE_JOURNAL_ENTRY_KINDS,
+  eventTypes: CORE_EVENT_TYPES,
+} as const
+
+const CANONICAL_SCHEMA = '"__nostro_schema__"'
+
+export const MIGRATION_CHECKSUMS: readonly string[] = MIGRATIONS.map((m) =>
+  migrationChecksum(m(CANONICAL_SCHEMA)),
+)
+
+/** Known checksums from published 0.1.0 releases for historical migrations. */
+export const KNOWN_010_CHECKSUMS: Readonly<Record<number, readonly string[]>> = {}
+
+export function isAcceptedMigrationChecksum(version: number, checksum: string): boolean {
+  if (MIGRATION_CHECKSUMS[version - 1] === checksum) return true
+  return KNOWN_010_CHECKSUMS[version]?.includes(checksum) ?? false
+}

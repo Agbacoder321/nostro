@@ -129,8 +129,14 @@ import {
   movementRecorded,
   parseAsset,
   sameFacts,
+  SchemaCheckResult,
+  SchemaChecksumError,
+  SchemaManifest,
+  SchemaTableManifest,
+  SchemaVersionError,
+  compareSchemaManifest,
 } from '@nostro-labs/nostro'
-import { MIGRATIONS } from './schema.js'
+import { MIGRATIONS, MIGRATION_CHECKSUMS, isAcceptedMigrationChecksum } from './schema.js'
 
 export interface SqliteStoreOptions {
   /** Path to the database file. Created if missing. */
@@ -1715,6 +1721,7 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
   private tail: Promise<unknown> = Promise.resolve()
   private readonly ids: () => string
   private readonly now: () => Date
+  private versionChecked = false
 
   constructor(options: SqliteStoreOptions) {
     const { filename } = options
@@ -1828,13 +1835,47 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
   migrate(): Promise<void> {
     return this.serial(async () => {
       const version = this.writer.pragma('user_version', { simple: true }) as number
+      if (version > MIGRATIONS.length) {
+        throw new SchemaVersionError(version, MIGRATIONS.length)
+      }
+      const hasMigrationsTable = (): boolean =>
+        this.writer.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migrations'").get() !== undefined
+
+      if (hasMigrationsTable()) {
+        const applied = this.writer.prepare('SELECT version, checksum FROM migrations ORDER BY version').all() as { version: number; checksum: string }[]
+        for (const row of applied) {
+          if (row.version > MIGRATIONS.length) {
+            throw new SchemaVersionError(row.version, MIGRATIONS.length)
+          }
+          if (!isAcceptedMigrationChecksum(row.version, row.checksum)) {
+            throw new SchemaChecksumError(row.version, MIGRATION_CHECKSUMS[row.version - 1] ?? 'unknown', row.checksum)
+          }
+        }
+        const recorded = new Set(applied.map((r) => r.version))
+        const now = this.now().getTime()
+        const insert = this.writer.prepare('INSERT OR IGNORE INTO migrations (version, checksum, applied_at) VALUES (?, ?, ?)')
+        for (let v = 1; v <= version; v++) {
+          if (!recorded.has(v)) {
+            insert.run(v, MIGRATION_CHECKSUMS[v - 1]!, now)
+          }
+        }
+      }
+
       for (let v = version + 1; v <= MIGRATIONS.length; v++) {
         // Existing entries are checked before the triggers that assume them.
         if (v === JOURNAL_RULES_MIGRATION && version >= 2) this.verifyJournalRules()
         this.writer.exec(MIGRATIONS[v - 1]!)
         this.writer.pragma(`user_version = ${v}`)
+        if (hasMigrationsTable()) {
+          const now = this.now().getTime()
+          const insert = this.writer.prepare('INSERT OR IGNORE INTO migrations (version, checksum, applied_at) VALUES (?, ?, ?)')
+          for (let prev = 1; prev <= v; prev++) {
+            insert.run(prev, MIGRATION_CHECKSUMS[prev - 1]!, now)
+          }
+        }
       }
       if (version < 6) this.backfillReferenceIndex()
+      this.versionChecked = true
     })
   }
 
@@ -1844,8 +1885,36 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
     return Promise.resolve({ current, latest: MIGRATIONS.length })
   }
 
+  /** Introspect the live SQLite schema and compare against a fresh migration manifest. */
+  checkSchema(): Promise<SchemaCheckResult> {
+    const actual = introspectSqliteSchema(this.reader, MIGRATIONS.length)
+    const fresh = new Database(':memory:')
+    try {
+      fresh.pragma('foreign_keys = ON')
+      registerJournalFunctions(fresh)
+      fresh.function('nostro_event_prune_allowed', () => 0)
+      for (let v = 1; v <= MIGRATIONS.length; v++) {
+        fresh.exec(MIGRATIONS[v - 1]!)
+        fresh.pragma(`user_version = ${v}`)
+      }
+      const expected = introspectSqliteSchema(fresh, MIGRATIONS.length)
+      return Promise.resolve(compareSchemaManifest(expected, actual))
+    } finally {
+      fresh.close()
+    }
+  }
+
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
     return this.serial(async () => {
+      if (!this.versionChecked) {
+        const current = this.writer.pragma('user_version', { simple: true }) as number
+        if (current > MIGRATIONS.length) {
+          throw new SchemaVersionError(current, MIGRATIONS.length)
+        }
+        if (current === MIGRATIONS.length) {
+          this.versionChecked = true
+        }
+      }
       const tx = new SqliteTx(this.writer, this.ids, this.now, (allowed) => {
         this.eventPruneAuthorized = allowed
       })
@@ -1863,4 +1932,54 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
     this.reader.close()
     this.writer.close()
   }
+}
+
+const normalizeSql = (sql: string | null): string =>
+  (sql ?? '').replace(/\s+/g, ' ').trim()
+
+/** Introspect a SQLite database into a canonical SchemaManifest. */
+export function introspectSqliteSchema(db: Database.Database, version = MIGRATIONS.length): SchemaManifest {
+  const tableRows = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .all() as { name: string; sql: string | null }[]
+
+  const tables: Record<string, SchemaTableManifest> = {}
+  for (const t of tableRows) {
+    const colRows = db.pragma(`table_info("${t.name}")`) as {
+      name: string
+      type: string
+      notnull: number
+      pk: number
+    }[]
+    const columns: Record<string, { type: string; nullable: boolean }> = {}
+    for (const c of colRows) {
+      columns[c.name] = { type: c.type.toUpperCase(), nullable: c.notnull === 0 && c.pk === 0 }
+    }
+
+    const indexRows = db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all(t.name) as { name: string; sql: string | null }[]
+    const indexes: Record<string, string> = {}
+    for (const idx of indexRows) {
+      indexes[idx.name] = normalizeSql(idx.sql)
+    }
+
+    const triggerRows = db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? ORDER BY name")
+      .all(t.name) as { name: string; sql: string | null }[]
+    const triggers: Record<string, string> = {}
+    for (const trg of triggerRows) {
+      triggers[trg.name] = normalizeSql(trg.sql)
+    }
+
+    const constraints: Record<string, string> = {}
+    const tableSql = normalizeSql(t.sql)
+    if (tableSql !== '') {
+      constraints['__ddl__'] = tableSql
+    }
+
+    tables[t.name] = { columns, indexes, constraints, triggers }
+  }
+
+  return { version, tables }
 }

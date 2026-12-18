@@ -52,6 +52,7 @@ import type {
 import type { Money } from '../money/index.js'
 import type { AssetId } from '../money/index.js'
 import type { EventQuery, OutboxEvent, PruneEventsResult } from './events.js'
+import type { SchemaCheckResult } from './schema-manifest.js'
 import type { Schedule, ScheduleQuery } from '../model/index.js'
 export type { DecisionQuery, NewDecisionSnapshot }
 import type {
@@ -508,6 +509,8 @@ export interface MigratableStore extends Store {
   /** Apply any pending migrations. */
   migrate(): Promise<void>
   schemaVersion(): Promise<SchemaVersion>
+  /** Compare the live database schema against the expected manifest. */
+  checkSchema(): Promise<SchemaCheckResult>
 }
 
 export type ConstraintName =
@@ -582,5 +585,28 @@ export class TransactionClosedError extends StoreError {
   constructor() {
     super('TX_CLOSED', 'This transaction has already committed or rolled back.')
     this.name = 'TransactionClosedError'
+  }
+}
+
+export class SchemaVersionError extends Error {
+  constructor(
+    public readonly current: number,
+    public readonly latest: number,
+    message = `Database schema version ${current} is newer than this version of nostro supports (${latest}). Upgrade nostro; nothing was changed.`,
+  ) {
+    super(message)
+    this.name = 'SchemaVersionError'
+  }
+}
+
+export class SchemaChecksumError extends Error {
+  constructor(
+    public readonly migration: number,
+    public readonly expected: string,
+    public readonly actual: string,
+    message = `Migration ${migration} checksum mismatch (expected ${expected}, got ${actual}). The migration may have been edited after it was applied.`,
+  ) {
+    super(message)
+    this.name = 'SchemaChecksumError'
   }
 }

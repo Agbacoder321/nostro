@@ -112,6 +112,12 @@ import {
   movementDecided,
   movementRecorded,
   sameFacts,
+  SchemaCheckResult,
+  SchemaChecksumError,
+  SchemaManifest,
+  SchemaTableManifest,
+  SchemaVersionError,
+  compareSchemaManifest,
 } from '@nostro-labs/nostro'
 import type {
   AccountEntityRow,
@@ -132,7 +138,7 @@ import type {
   ScheduleRow,
 } from './rows.js'
 import { flag, memoColumns, storedOpeningBalance, toAccountEntity, toAccountOpening, toAllocation, toDecisionRecord, toDeliveryAttempt, toEntity, toEvent, toException, toExpectation, toInternalTransferLink, toJournalEntry, toMovement, toRewind, toSchedule, toValuation } from './rows.js'
-import { MIGRATIONS, quoteSchema } from './schema.js'
+import { MIGRATIONS, MIGRATION_CHECKSUMS, isAcceptedMigrationChecksum, quoteSchema } from './schema.js'
 
 export interface MysqlStoreOptions {
   readonly pool?: Pool
@@ -1686,6 +1692,7 @@ export class MysqlStore extends MysqlReader implements MigratableStore {
   private readonly database: string
   private readonly ids: () => string
   private readonly now: () => Date
+  private versionChecked = false
 
   constructor(options: MysqlStoreOptions) {
     if (options.pool === undefined && options.connectionString === undefined) {
@@ -1808,18 +1815,46 @@ export class MysqlStore extends MysqlReader implements MigratableStore {
       await conn.query(
         `CREATE TABLE IF NOT EXISTS ${this.s}.migrations (
            version    INT NOT NULL PRIMARY KEY,
+           checksum   VARCHAR(64),
            applied_at ${TIME} NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
          )${ENGINE}`,
       )
-      const [rows] = await conn.query<RowDataPacket[]>(
-        `SELECT COALESCE(MAX(version), 0) AS version FROM ${this.s}.migrations`,
+      const [colRows] = await conn.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS n FROM information_schema.COLUMNS
+          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'migrations' AND COLUMN_NAME = 'checksum'`,
+        [this.database],
       )
-      const version = Number(rows[0]?.version ?? 0)
+      if (Number(colRows[0]?.n ?? 0) === 0) {
+        await conn.query(`ALTER TABLE ${this.s}.migrations ADD COLUMN checksum VARCHAR(64)`)
+      }
+      const [applied] = await conn.query<RowDataPacket[]>(
+        `SELECT version, checksum FROM ${this.s}.migrations ORDER BY version`,
+      )
+      for (const row of applied) {
+        const v = Number(row.version)
+        if (v > MIGRATIONS.length) {
+          throw new SchemaVersionError(v, MIGRATIONS.length)
+        }
+        const checksum = row.checksum as string | null
+        if (checksum === null) {
+          await conn.query(`UPDATE ${this.s}.migrations SET checksum = ? WHERE version = ?`, [
+            MIGRATION_CHECKSUMS[v - 1]!,
+            v,
+          ])
+        } else if (!isAcceptedMigrationChecksum(v, checksum)) {
+          throw new SchemaChecksumError(v, MIGRATION_CHECKSUMS[v - 1] ?? 'unknown', checksum)
+        }
+      }
+      const version = applied.length === 0 ? 0 : Number(applied[applied.length - 1]!.version)
       for (let v = version + 1; v <= MIGRATIONS.length; v++) {
         for (const statement of MIGRATIONS[v - 1]!(this.s)) await conn.query(statement)
-        await conn.query(`INSERT INTO ${this.s}.migrations (version) VALUES (?)`, [v])
+        await conn.query(`INSERT INTO ${this.s}.migrations (version, checksum) VALUES (?, ?)`, [
+          v,
+          MIGRATION_CHECKSUMS[v - 1]!,
+        ])
       }
       if (version < 5) await this.backfillReferenceIndex(conn)
+      this.versionChecked = true
     } finally {
       if (locked) await conn.query('SELECT RELEASE_LOCK(?)', [lock]).catch(() => undefined)
       conn.release()
@@ -1839,6 +1874,40 @@ export class MysqlStore extends MysqlReader implements MigratableStore {
     return { current: Number(row?.version ?? 0), latest }
   }
 
+  async checkSchema(): Promise<SchemaCheckResult> {
+    const conn = await this.pool.getConnection()
+    const tempDb = `__nostro_check_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+    const tempQuoted = quoteSchema(tempDb)
+    try {
+      const actual = await introspectMysqlSchema(conn, this.database, MIGRATIONS.length)
+      await conn.query(`CREATE DATABASE ${tempQuoted} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+      try {
+        await conn.query(`USE ${tempQuoted}`)
+        await conn.query(
+          `CREATE TABLE ${tempQuoted}.migrations (
+             version    INT NOT NULL PRIMARY KEY,
+             checksum   VARCHAR(64),
+             applied_at ${TIME} NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+           )${ENGINE}`,
+        )
+        for (let v = 1; v <= MIGRATIONS.length; v++) {
+          for (const statement of MIGRATIONS[v - 1]!(tempQuoted)) await conn.query(statement)
+          await conn.query(`INSERT INTO ${tempQuoted}.migrations (version, checksum) VALUES (?, ?)`, [
+            v,
+            MIGRATION_CHECKSUMS[v - 1]!,
+          ])
+        }
+        const expected = await introspectMysqlSchema(conn, tempDb, MIGRATIONS.length)
+        return compareSchemaManifest(expected, actual)
+      } finally {
+        await conn.query(`USE ${this.s}`).catch(() => undefined)
+        await conn.query(`DROP DATABASE IF EXISTS ${tempQuoted}`).catch(() => undefined)
+      }
+    } finally {
+      conn.release()
+    }
+  }
+
   async transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -1851,6 +1920,15 @@ export class MysqlStore extends MysqlReader implements MigratableStore {
   }
 
   private async transactionOnce<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
+    if (!this.versionChecked) {
+      const { current, latest } = await this.schemaVersion()
+      if (current > latest) {
+        throw new SchemaVersionError(current, latest)
+      }
+      if (current === latest) {
+        this.versionChecked = true
+      }
+    }
     const conn = await this.pool.getConnection()
     const tx = new MysqlTx(this.s, conn, this.ids, this.now)
     let broken: Error | undefined
@@ -1877,4 +1955,88 @@ export class MysqlStore extends MysqlReader implements MigratableStore {
   async close(): Promise<void> {
     if (this.ownsPool) await this.pool.end()
   }
+}
+
+const normalizeMysqlSql = (db: string, sql: string): string =>
+  sql.replaceAll(`\`${db}\`.`, '').replaceAll(`${db}.`, '').replace(/\s+/g, ' ').trim()
+
+/** Introspect a MySQL database into a canonical SchemaManifest. */
+export async function introspectMysqlSchema(
+  conn: PoolConnection,
+  database: string,
+  version = MIGRATIONS.length,
+): Promise<SchemaManifest> {
+  const [tableRows] = await conn.query<RowDataPacket[]>(
+    `SELECT TABLE_NAME AS table_name FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'
+      ORDER BY TABLE_NAME`,
+    [database],
+  )
+  const [colRows] = await conn.query<RowDataPacket[]>(
+    `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type, IS_NULLABLE AS is_nullable
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = ?
+      ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+    [database],
+  )
+  const [idxRows] = await conn.query<RowDataPacket[]>(
+    `SELECT TABLE_NAME AS table_name, INDEX_NAME AS index_name, NON_UNIQUE AS non_unique,
+            GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS cols
+       FROM information_schema.STATISTICS
+      WHERE TABLE_SCHEMA = ?
+      GROUP BY TABLE_NAME, INDEX_NAME, NON_UNIQUE
+      ORDER BY TABLE_NAME, INDEX_NAME`,
+    [database],
+  )
+  const [conRows] = await conn.query<RowDataPacket[]>(
+    `SELECT tc.TABLE_NAME AS table_name, tc.CONSTRAINT_NAME AS constraint_name, tc.CONSTRAINT_TYPE AS constraint_type,
+            COALESCE(cc.CHECK_CLAUSE, '') AS check_clause
+       FROM information_schema.TABLE_CONSTRAINTS tc
+       LEFT JOIN information_schema.CHECK_CONSTRAINTS cc
+         ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+      WHERE tc.TABLE_SCHEMA = ?
+      ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME`,
+    [database],
+  )
+  const [trgRows] = await conn.query<RowDataPacket[]>(
+    `SELECT EVENT_OBJECT_TABLE AS table_name, TRIGGER_NAME AS trigger_name, ACTION_TIMING AS action_timing,
+            EVENT_MANIPULATION AS event_manipulation, ACTION_STATEMENT AS action_statement
+       FROM information_schema.TRIGGERS
+      WHERE TRIGGER_SCHEMA = ?
+      ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME`,
+    [database],
+  )
+
+  const tables: Record<string, SchemaTableManifest> = {}
+  for (const t of tableRows) {
+    const name = String(t.table_name)
+    const columns: Record<string, { type: string; nullable: boolean }> = {}
+    for (const c of colRows) {
+      if (String(c.table_name) !== name) continue
+      columns[String(c.column_name)] = {
+        type: String(c.column_type),
+        nullable: String(c.is_nullable) === 'YES',
+      }
+    }
+    const indexes: Record<string, string> = {}
+    for (const i of idxRows) {
+      if (String(i.table_name) !== name) continue
+      indexes[String(i.index_name)] = `${Number(i.non_unique) === 0 ? 'UNIQUE' : 'INDEX'} (${String(i.cols)})`
+    }
+    const constraints: Record<string, string> = {}
+    for (const con of conRows) {
+      if (String(con.table_name) !== name) continue
+      const cname = String(con.constraint_name)
+      const ctype = String(con.constraint_type)
+      const clause = String(con.check_clause ?? '')
+      constraints[cname] = clause !== '' ? `${ctype}: ${normalizeMysqlSql(database, clause)}` : ctype
+    }
+    const triggers: Record<string, string> = {}
+    for (const trg of trgRows) {
+      if (String(trg.table_name) !== name) continue
+      triggers[String(trg.trigger_name)] = `${String(trg.action_timing)} ${String(trg.event_manipulation)}: ${normalizeMysqlSql(database, String(trg.action_statement))}`
+    }
+    tables[name] = { columns, indexes, constraints, triggers }
+  }
+  return { version, tables }
 }

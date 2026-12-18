@@ -9,11 +9,24 @@ import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { StoreTx } from '@nostro-labs/nostro'
-import { Money, NATIVE, doctor } from '@nostro-labs/nostro'
+import {
+  DISPOSITIONS,
+  EVENT_TYPES,
+  EXCEPTION_CODES,
+  EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS,
+  LINE_ROLES,
+  MOVEMENT_KINDS,
+  Money,
+  NATIVE,
+  SchemaChecksumError,
+  SchemaVersionError,
+  doctor,
+} from '@nostro-labs/nostro'
 import { describeStoreConformance, describeStoreProperties } from '@nostro-labs/store-conformance'
 import { PostgresStore, STORE_CONTRACT_VERSION } from '../src/index.js'
 import type { PostgresRlsOptions } from '../src/index.js'
-import { MIGRATIONS, quoteSchema } from '../src/schema.js'
+import { MIGRATIONS, SCHEMA_LISTS, quoteSchema } from '../src/schema.js'
 
 const url = process.env.NOSTRO_TEST_DATABASE_URL
 if (url === undefined && process.env.CI !== undefined) {
@@ -595,6 +608,42 @@ if (pool === undefined) {
         expect((await store.getMovement('t', movement.id))!.amount.toString()).toBe('10.0000000')
         expect(await store.listJournalEntries({ tenantId: 't' })).toEqual([])
         expect(await store.listEvents({ tenantId: 't' })).toEqual([])
+      })
+
+      it('refuses a newer database, an edited migration checksum, and detects dropped triggers', async () => {
+        const store = await freshStore()
+        const s = `"${schemas[schemas.length - 1]!}"`
+        expect((await store.checkSchema()).ok).toBe(true)
+
+        // Newer version
+        await pool.query(`INSERT INTO ${s}.migrations (version, checksum) VALUES (99, 'abc')`)
+        await expect(store.migrate()).rejects.toBeInstanceOf(SchemaVersionError)
+        const freshHandle = new PostgresStore({ pool, schema: schemas[schemas.length - 1]! })
+        await expect(freshHandle.transaction(async (tx) => tx.listMovements({ tenantId: 't' }))).rejects.toBeInstanceOf(SchemaVersionError)
+        await pool.query(`DELETE FROM ${s}.migrations WHERE version = 99`)
+
+        // Edited checksum
+        await pool.query(`UPDATE ${s}.migrations SET checksum = $1 WHERE version = 1`, ['0'.repeat(64)])
+        await expect(store.migrate()).rejects.toThrow(/Migration 1 checksum mismatch/)
+        await expect(store.migrate()).rejects.toBeInstanceOf(SchemaChecksumError)
+
+        // Damaged trigger
+        await pool.query(`DROP TRIGGER events_append_only ON ${s}.events`)
+        const damaged = await store.checkSchema()
+        expect(damaged.ok).toBe(false)
+        expect(damaged.differences).toContainEqual(
+          expect.objectContaining({ kind: 'trigger', name: 'events.events_append_only', status: 'missing' }),
+        )
+      })
+
+      it('matches core value lists in schema.ts', () => {
+        expect([...SCHEMA_LISTS.movementKinds]).toEqual([...MOVEMENT_KINDS])
+        expect([...SCHEMA_LISTS.dispositions]).toEqual([...DISPOSITIONS])
+        expect([...SCHEMA_LISTS.expectationStatuses]).toEqual([...EXPECTATION_STATUSES])
+        expect([...SCHEMA_LISTS.exceptionCodes]).toEqual([...EXCEPTION_CODES])
+        expect([...SCHEMA_LISTS.lineRoles]).toEqual([...LINE_ROLES])
+        expect([...SCHEMA_LISTS.journalEntryKinds]).toEqual([...JOURNAL_ENTRY_KINDS])
+        expect([...SCHEMA_LISTS.eventTypes]).toEqual([...EVENT_TYPES])
       })
 
       it('backfills the text-memo index when upgrading a database with existing rows', async () => {

@@ -1,12 +1,29 @@
 /**
- * The SQLite schema, as ordered migrations tracked in `PRAGMA user_version`.
+ * The SQLite schema, as ordered migrations tracked in `PRAGMA user_version`
+ * and the `migrations` table (with SHA-256 checksums).
  *
  * SQLite integers stop at 64 bits, so amounts are stored as decimal text and
  * constrained to positive integers without leading zeros; sums are taken in
  * application code as bigints. Text memos are BLOBs so NUL survives.
  *
  * Append new migrations; never edit one that has shipped.
+ *
+ * How to add a new value to a closed list (e.g. EXCEPTION_CODES, LINE_ROLES, EVENT_TYPES):
+ * 1. Add the value to the exported constant in `@nostro-labs/nostro`.
+ * 2. Leave existing migrations untouched with their literal lists so their checksums never change.
+ * 3. Append a new migration that updates the CHECK constraint using the imported list from `@nostro-labs/nostro`.
+ * 4. Update `SCHEMA_LISTS` and regenerate the schema manifest.
  */
+import {
+  DISPOSITIONS as CORE_DISPOSITIONS,
+  EVENT_TYPES as CORE_EVENT_TYPES,
+  EXCEPTION_CODES as CORE_EXCEPTION_CODES,
+  EXPECTATION_STATUSES as CORE_EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS as CORE_JOURNAL_ENTRY_KINDS,
+  LINE_ROLES as CORE_LINE_ROLES,
+  MOVEMENT_KINDS as CORE_MOVEMENT_KINDS,
+  migrationChecksum,
+} from '@nostro-labs/nostro'
 
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(', ')
 
@@ -883,5 +900,32 @@ PRIMARY KEY (tenant_id, destination)
              CASE WHEN last_exported_at < 100000000000 THEN last_exported_at * 1000 ELSE last_exported_at END
         FROM exports;
   `,
-
+  // Migration checksums table for detecting edited or tampered migrations.
+  `
+    CREATE TABLE IF NOT EXISTS migrations (
+      version    INTEGER PRIMARY KEY,
+      checksum   TEXT NOT NULL,
+      applied_at INTEGER NOT NULL
+    );
+  `,
 ]
+
+export const SCHEMA_LISTS = {
+  movementKinds: CORE_MOVEMENT_KINDS,
+  dispositions: CORE_DISPOSITIONS,
+  expectationStatuses: CORE_EXPECTATION_STATUSES,
+  exceptionCodes: CORE_EXCEPTION_CODES,
+  lineRoles: CORE_LINE_ROLES,
+  journalEntryKinds: CORE_JOURNAL_ENTRY_KINDS,
+  eventTypes: CORE_EVENT_TYPES,
+} as const
+
+export const MIGRATION_CHECKSUMS: readonly string[] = MIGRATIONS.map((sql) => migrationChecksum(sql))
+
+/** Known checksums from published 0.1.0 releases for historical migrations. */
+export const KNOWN_010_CHECKSUMS: Readonly<Record<number, readonly string[]>> = {}
+
+export function isAcceptedMigrationChecksum(version: number, checksum: string): boolean {
+  if (MIGRATION_CHECKSUMS[version - 1] === checksum) return true
+  return KNOWN_010_CHECKSUMS[version]?.includes(checksum) ?? false
+}

@@ -27,6 +27,11 @@ await store.migrate() // creates the schema and applies pending migrations; safe
 - The journal's cash and issued lines are checked again at COMMIT by a deferred trigger. Using exact
   `NUMERIC` arithmetic, a movement's cumulative balance-role lines must net to zero or to the
   movement's signed amount; a raw insert that breaks this fails when the transaction commits.
+- **Schema integrity:** Every applied migration is stored with its SHA-256 checksum in `migrations`.
+  `migrate()` and the first `transaction()` refuse a newer database with `SchemaVersionError`, and
+  `migrate()` refuses an edited migration with `SchemaChecksumError`. `store.checkSchema()` (and
+  `nostro migrate --check`) compares tables, columns, indexes, constraints and triggers against a
+  fresh migration in a rolled-back transaction without modifying anything.
 
 Pass `pool` instead of `connectionString` to share a pool you manage; the store will not end it.
 

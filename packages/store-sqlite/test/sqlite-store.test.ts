@@ -4,10 +4,24 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { StoreTx } from '@nostro-labs/nostro'
-import { Money, NATIVE, STORE_CONTRACT_VERSION, doctor } from '@nostro-labs/nostro'
+import {
+  DISPOSITIONS,
+  EVENT_TYPES,
+  EXCEPTION_CODES,
+  EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS,
+  LINE_ROLES,
+  MOVEMENT_KINDS,
+  Money,
+  NATIVE,
+  STORE_CONTRACT_VERSION,
+  SchemaChecksumError,
+  SchemaVersionError,
+  doctor,
+} from '@nostro-labs/nostro'
 import { describeStoreConformance, describeStoreProperties } from '@nostro-labs/store-conformance'
 import { SqliteStore, registerJournalFunctions } from '../src/index.js'
-import { MIGRATIONS } from '../src/schema.js'
+import { MIGRATIONS, SCHEMA_LISTS } from '../src/schema.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'nostro-sqlite-'))
 let files = 0
@@ -403,5 +417,70 @@ describe('SqliteStore', () => {
     const db = new Database(filename, { readonly: true })
     expect(db.pragma('user_version', { simple: true })).toBe(14)
     db.close()
+  })
+
+  it('refuses a newer database on migrate() and on first transaction() without changing anything', async () => {
+    const filename = freshFile()
+    const store = await freshStore(filename)
+    await store.close()
+
+    const db = new Database(filename)
+    db.pragma('user_version = 99')
+    db.close()
+
+    const older = new SqliteStore({ filename })
+    await expect(older.migrate()).rejects.toBeInstanceOf(SchemaVersionError)
+    await expect(
+      older.transaction(async (tx) => tx.listMovements({ tenantId: 't' })),
+    ).rejects.toBeInstanceOf(SchemaVersionError)
+    await older.close()
+
+    const check = new Database(filename, { readonly: true })
+    expect(check.pragma('user_version', { simple: true })).toBe(99)
+    check.close()
+  })
+
+  it('refuses an edited migration checksum and names the migration', async () => {
+    const filename = freshFile()
+    const store = await freshStore(filename)
+    await store.close()
+
+    const db = new Database(filename)
+    db.prepare('UPDATE migrations SET checksum = ? WHERE version = 1').run('0'.repeat(64))
+    db.close()
+
+    const reopened = new SqliteStore({ filename })
+    await expect(reopened.migrate()).rejects.toThrow(/Migration 1 checksum mismatch/)
+    await expect(reopened.migrate()).rejects.toBeInstanceOf(SchemaChecksumError)
+    await reopened.close()
+  })
+
+  it('detects damaged schema objects via checkSchema()', async () => {
+    const filename = freshFile()
+    const store = await freshStore(filename)
+    expect((await store.checkSchema()).ok).toBe(true)
+    await store.close()
+
+    const db = new Database(filename)
+    db.exec('DROP TRIGGER events_no_delete')
+    db.close()
+
+    const damaged = new SqliteStore({ filename })
+    const result = await damaged.checkSchema()
+    expect(result.ok).toBe(false)
+    expect(result.differences).toContainEqual(
+      expect.objectContaining({ kind: 'trigger', name: 'events.events_no_delete', status: 'missing' }),
+    )
+    await damaged.close()
+  })
+
+  it('matches core value lists in schema.ts', () => {
+    expect([...SCHEMA_LISTS.movementKinds]).toEqual([...MOVEMENT_KINDS])
+    expect([...SCHEMA_LISTS.dispositions]).toEqual([...DISPOSITIONS])
+    expect([...SCHEMA_LISTS.expectationStatuses]).toEqual([...EXPECTATION_STATUSES])
+    expect([...SCHEMA_LISTS.exceptionCodes]).toEqual([...EXCEPTION_CODES])
+    expect([...SCHEMA_LISTS.lineRoles]).toEqual([...LINE_ROLES])
+    expect([...SCHEMA_LISTS.journalEntryKinds]).toEqual([...JOURNAL_ENTRY_KINDS])
+    expect([...SCHEMA_LISTS.eventTypes]).toEqual([...EVENT_TYPES])
   })
 })

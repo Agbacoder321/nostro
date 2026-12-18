@@ -126,6 +126,12 @@ import {
   movementDecided,
   movementRecorded,
   sameFacts,
+  SchemaCheckResult,
+  SchemaChecksumError,
+  SchemaManifest,
+  SchemaTableManifest,
+  SchemaVersionError,
+  compareSchemaManifest,
 } from '@nostro-labs/nostro'
 import type {
   AccountEntityRow,
@@ -146,7 +152,7 @@ import type {
   RewindRow,
 } from './rows.js'
 import { memoColumns, storedOpeningBalance, toAccountEntity, toAccountOpening, toAllocation, toDecisionRecord, toDeliveryAttempt, toEntity, toEvent, toException, toExpectation, toInternalTransferLink, toJournalEntry, toMovement, toRewind, toSchedule, toValuation } from './rows.js'
-import { MIGRATIONS, quoteSchema, rlsPolicySql, RLS_BYPASS_SETTING, RLS_TENANT_SETTING } from './schema.js'
+import { MIGRATIONS, MIGRATION_CHECKSUMS, isAcceptedMigrationChecksum, quoteSchema, rlsPolicySql, RLS_BYPASS_SETTING, RLS_TENANT_SETTING } from './schema.js'
 
 export interface PostgresRlsOptions {
   /** Enable per-tenant isolation. Off by default. */
@@ -185,7 +191,7 @@ export interface TenantScopedStore {
 
 type Run = <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => Promise<R[]>
 
-const tenantlessMethods = new Set(['findApiKeyByDigest', 'revokeApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'close', 'transaction', 'forTenant'])
+const tenantlessMethods = new Set(['findApiKeyByDigest', 'revokeApiKey', 'recordApiKeyUse', 'migrate', 'schemaVersion', 'checkSchema', 'close', 'transaction', 'forTenant'])
 
 function tenantOf(method: string, args: readonly unknown[]): string | undefined {
   if (tenantlessMethods.has(method)) return undefined
@@ -1787,6 +1793,7 @@ export class PostgresStore extends PgReader implements MigratableStore {
   private readonly rls: PostgresRlsOptions | undefined
   private readonly rlsContext: AsyncLocalStorage<string> | undefined
   private readonly rlsSetting: string
+  private versionChecked = false
   /**
    * Set while looking up API keys before any tenant is known: the digest is
    * what decides the tenant, so row-level security cannot scope that read.
@@ -1881,22 +1888,45 @@ export class PostgresStore extends PgReader implements MigratableStore {
       await client.query(
         `CREATE TABLE IF NOT EXISTS ${this.s}.migrations (
            version    integer PRIMARY KEY,
+           checksum   text,
            applied_at timestamptz NOT NULL DEFAULT now()
          )`,
       )
-      const { rows } = await client.query<{ version: number }>(
-        `SELECT coalesce(max(version), 0) AS version FROM ${this.s}.migrations`,
+      await client.query(`ALTER TABLE ${this.s}.migrations ADD COLUMN IF NOT EXISTS checksum text`)
+      const { rows: applied } = await client.query<{ version: number; checksum: string | null }>(
+        `SELECT version, checksum FROM ${this.s}.migrations ORDER BY version`,
       )
-      const version = rows[0]!.version
+      for (const row of applied) {
+        if (row.version > MIGRATIONS.length) {
+          throw new SchemaVersionError(row.version, MIGRATIONS.length)
+        }
+        if (row.checksum === null) {
+          await client.query(`UPDATE ${this.s}.migrations SET checksum = $1 WHERE version = $2`, [
+            MIGRATION_CHECKSUMS[row.version - 1]!,
+            row.version,
+          ])
+        } else if (!isAcceptedMigrationChecksum(row.version, row.checksum)) {
+          throw new SchemaChecksumError(
+            row.version,
+            MIGRATION_CHECKSUMS[row.version - 1] ?? 'unknown',
+            row.checksum,
+          )
+        }
+      }
+      const version = applied.length === 0 ? 0 : applied[applied.length - 1]!.version
       for (let v = version + 1; v <= MIGRATIONS.length; v++) {
         await client.query(MIGRATIONS[v - 1]!(this.s))
-        await client.query(`INSERT INTO ${this.s}.migrations (version) VALUES ($1)`, [v])
+        await client.query(`INSERT INTO ${this.s}.migrations (version, checksum) VALUES ($1, $2)`, [
+          v,
+          MIGRATION_CHECKSUMS[v - 1]!,
+        ])
       }
       if (version < 5) await this.backfillReferenceIndex(client)
       if (this.rls !== undefined && this.rlsSetting !== RLS_TENANT_SETTING) {
         await client.query(rlsPolicySql(this.s, this.rlsSetting))
       }
       await client.query('COMMIT')
+      this.versionChecked = true
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined)
       throw err
@@ -1914,6 +1944,41 @@ export class PostgresStore extends PgReader implements MigratableStore {
       `SELECT coalesce(max(version), 0) AS version FROM ${this.s}.migrations`,
     )
     return { current: row!.version, latest }
+  }
+
+  /** Compare the live PostgreSQL schema against a fresh migration in a rolled-back transaction. */
+  async checkSchema(): Promise<SchemaCheckResult> {
+    const client = await this.pool.connect()
+    try {
+      const actual = await introspectPostgresSchema(client, this.schema, MIGRATIONS.length)
+      const tempSchema = `__nostro_check_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+      const tempQuoted = quoteSchema(tempSchema)
+      await client.query('BEGIN')
+      try {
+        await client.query('SELECT set_config($1, $2, true)', [RLS_BYPASS_SETTING, 'on'])
+        await client.query(`CREATE SCHEMA ${tempQuoted}`)
+        await client.query(
+          `CREATE TABLE ${tempQuoted}.migrations (
+             version    integer PRIMARY KEY,
+             checksum   text,
+             applied_at timestamptz NOT NULL DEFAULT now()
+           )`,
+        )
+        for (let v = 1; v <= MIGRATIONS.length; v++) {
+          await client.query(MIGRATIONS[v - 1]!(tempQuoted))
+          await client.query(`INSERT INTO ${tempQuoted}.migrations (version, checksum) VALUES ($1, $2)`, [
+            v,
+            MIGRATION_CHECKSUMS[v - 1]!,
+          ])
+        }
+        const expected = await introspectPostgresSchema(client, tempSchema, MIGRATIONS.length)
+        return compareSchemaManifest(expected, actual)
+      } finally {
+        await client.query('ROLLBACK').catch(() => undefined)
+      }
+    } finally {
+      client.release()
+    }
   }
 
   async transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>
@@ -1937,6 +2002,15 @@ export class PostgresStore extends PgReader implements MigratableStore {
   }
 
   private async transactionOnce<T>(fn: (tx: StoreTx) => Promise<T>, tenantId?: string): Promise<T> {
+    if (!this.versionChecked) {
+      const { current, latest } = await this.schemaVersion()
+      if (current > latest) {
+        throw new SchemaVersionError(current, latest)
+      }
+      if (current === latest) {
+        this.versionChecked = true
+      }
+    }
     const client = await this.pool.connect()
     const pin = this.rls === undefined
       ? undefined
@@ -1995,4 +2069,97 @@ export class PostgresStore extends PgReader implements MigratableStore {
   async close(): Promise<void> {
     if (this.ownsPool) await this.pool.end()
   }
+}
+
+const normalizePgSql = (schema: string, sql: string): string =>
+  sql.replaceAll(`"${schema}".`, '').replaceAll(`${schema}.`, '').replace(/\s+/g, ' ').trim()
+
+/** Introspect a PostgreSQL schema into a canonical SchemaManifest. */
+export async function introspectPostgresSchema(
+  client: PoolClient,
+  schema: string,
+  version = MIGRATIONS.length,
+): Promise<SchemaManifest> {
+  const { rows: tableRows } = await client.query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables
+      WHERE table_schema = $1 AND table_type = 'BASE TABLE'
+      ORDER BY table_name`,
+    [schema],
+  )
+  const { rows: colRows } = await client.query<{
+    table_name: string
+    column_name: string
+    data_type: string
+    udt_name: string
+    is_nullable: string
+  }>(
+    `SELECT table_name, column_name, data_type, udt_name, is_nullable
+       FROM information_schema.columns
+      WHERE table_schema = $1
+      ORDER BY table_name, ordinal_position`,
+    [schema],
+  )
+  const { rows: idxRows } = await client.query<{
+    tablename: string
+    indexname: string
+    indexdef: string
+  }>(
+    `SELECT tablename, indexname, indexdef
+       FROM pg_indexes
+      WHERE schemaname = $1
+      ORDER BY tablename, indexname`,
+    [schema],
+  )
+  const { rows: conRows } = await client.query<{
+    table_name: string
+    conname: string
+    condef: string
+  }>(
+    `SELECT c.relname AS table_name, con.conname, pg_get_constraintdef(con.oid) AS condef
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+      ORDER BY c.relname, con.conname`,
+    [schema],
+  )
+  const { rows: trgRows } = await client.query<{
+    table_name: string
+    tgname: string
+    tgdef: string
+  }>(
+    `SELECT c.relname AS table_name, t.tgname, pg_get_triggerdef(t.oid) AS tgdef
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND NOT t.tgisinternal
+      ORDER BY c.relname, t.tgname`,
+    [schema],
+  )
+
+  const tables: Record<string, SchemaTableManifest> = {}
+  for (const { table_name: name } of tableRows) {
+    const columns: Record<string, { type: string; nullable: boolean }> = {}
+    for (const c of colRows) {
+      if (c.table_name !== name) continue
+      columns[c.column_name] = { type: c.data_type === 'USER-DEFINED' ? c.udt_name : c.data_type, nullable: c.is_nullable === 'YES' }
+    }
+    const indexes: Record<string, string> = {}
+    for (const i of idxRows) {
+      if (i.tablename !== name) continue
+      indexes[i.indexname] = normalizePgSql(schema, i.indexdef)
+    }
+    const constraints: Record<string, string> = {}
+    for (const con of conRows) {
+      if (con.table_name !== name) continue
+      constraints[con.conname] = normalizePgSql(schema, con.condef)
+    }
+    const triggers: Record<string, string> = {}
+    for (const trg of trgRows) {
+      if (trg.table_name !== name) continue
+      triggers[trg.tgname] = normalizePgSql(schema, trg.tgdef)
+    }
+    tables[name] = { columns, indexes, constraints, triggers }
+  }
+  return { version, tables }
 }
