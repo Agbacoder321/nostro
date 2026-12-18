@@ -195,6 +195,38 @@ export function describeStoreConformance(name: string, makeStore: () => Store | 
         const page = await store.listMovements({ tenantId: T, afterSeq: a.seq, limit: 1 })
         expect(page.map((m) => m.id)).toEqual([b.id])
       })
+
+      it('preserves event order, intra-batch duplicates, and multi-tenant batches in insertMovements and insertExpectations', async () => {
+        const mA1 = movement({ tenantId: T, externalId: 'batch-1' })
+        const mB1 = movement({ tenantId: T2, externalId: 'batch-b1' })
+        const mA2 = movement({ tenantId: T, externalId: 'batch-2' })
+        const res = await store.transaction((tx) => tx.insertMovements([mA1, mB1, mA1, mA2]))
+        expect(res.inserted.map((m) => m.externalId)).toEqual(['batch-1', 'batch-b1', 'batch-2'])
+        expect(res.duplicates.map((m) => m.externalId)).toEqual(['batch-1'])
+        expect(res.conflicts).toEqual([])
+
+        const eventsT = await store.listEvents({ tenantId: T })
+        const eventsT2 = await store.listEvents({ tenantId: T2 })
+        expect(eventsT.map((e) => e.subjectId)).toEqual([res.inserted[0]!.id, res.inserted[2]!.id])
+        expect(eventsT2.map((e) => e.subjectId)).toEqual([res.inserted[1]!.id])
+
+        const exps = await store.transaction((tx) =>
+          tx.insertExpectations([
+            { tenantId: T, reference: 'BATCH-1', account: ACCOUNT, amount: usdc('10') },
+            { tenantId: T, reference: 'BATCH-2', account: ACCOUNT, amount: usdc('20') },
+          ]),
+        )
+        expect(exps.map((e) => e.reference)).toEqual(['BATCH-1', 'BATCH-2'])
+        await expect(
+          store.transaction((tx) =>
+            tx.insertExpectations([
+              { tenantId: T, reference: 'BATCH-OK', account: ACCOUNT, amount: usdc('10') },
+              { tenantId: T, reference: '', account: ACCOUNT, amount: usdc('10') },
+            ]),
+          ),
+        ).rejects.toThrow(/index 1/)
+        expect(await store.getExpectationByReference(T, 'BATCH-OK')).toBeNull()
+      })
     })
 
     describe('entities (conformance)', () => {

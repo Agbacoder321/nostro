@@ -374,6 +374,8 @@ export interface StoreTx extends StoreReader, JournalTx {
 
   /** Fails with `expectation_reference_unique` if the reference is taken in this tenant. */
   insertExpectation(expectation: NewExpectation): Promise<Expectation>
+  /** Insert multiple expectations atomically. One invalid item fails the whole batch and names its index. */
+  insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]>
   insertSchedule(schedule: NewSchedule): Promise<Schedule>
   endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule>
 

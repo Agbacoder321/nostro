@@ -1338,7 +1338,36 @@ class SqliteTx extends SqliteReader implements StoreTx {
     return toSchedule(row)
   }
 
+  async insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]> {
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        assertValidNewExpectation(batch[i]!)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}: ${msg}`)
+        throw new Error(`expectation at index ${i}: ${msg}`)
+      }
+    }
+    const out: Expectation[] = []
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        out.push(await this.insertExpectationSingle(batch[i]!))
+      } catch (err) {
+        if (err instanceof ConstraintError) {
+          throw new ConstraintError(err.constraint, `expectation at index ${i}: ${err.message}`)
+        }
+        throw err
+      }
+    }
+    return out
+  }
+
   async insertExpectation(n: NewExpectation): Promise<Expectation> {
+    const [created] = await this.insertExpectations([n])
+    return created!
+  }
+
+  private async insertExpectationSingle(n: NewExpectation): Promise<Expectation> {
     assertValidNewExpectation(n)
     if ((await this.getExpectationByReference(n.tenantId, n.reference)) !== null) {
       throw new ConstraintError(

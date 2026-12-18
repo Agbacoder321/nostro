@@ -95,6 +95,7 @@ import {
   ConstraintError,
   NotFoundError,
   TransactionClosedError,
+  ValidationError,
   assertValidNewAccountEntity,
   assertValidNewAccountOpening,
   assertValidNewAllocation,
@@ -830,14 +831,50 @@ class PgTx extends PgReader implements StoreTx {
    */
   private async emit(event: NewOutboxEvent | null): Promise<void> {
     if (event === null) return
-    if (this.pin?.tenant !== undefined && this.pin.tenant !== event.tenantId) {
-      throw new Error(`event tenant ${JSON.stringify(event.tenantId)} does not match the pinned tenant`)
+    await this.emitAll([event])
+  }
+
+  /**
+   * Append events to the event log in this transaction. Acquires the per-tenant
+   * advisory lock once per distinct tenant in deterministic order, then inserts
+   * in chunks of up to 1,000 rows so statement count stays flat for batches.
+   */
+  private async emitAll(events: readonly NewOutboxEvent[]): Promise<void> {
+    if (events.length === 0) return
+    const tenants = new Set<string>()
+    for (const event of events) {
+      if (this.pin?.tenant !== undefined && this.pin.tenant !== event.tenantId) {
+        throw new Error(`event tenant ${JSON.stringify(event.tenantId)} does not match the pinned tenant`)
+      }
+      tenants.add(event.tenantId)
     }
-    await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:events:${this.s}:${event.tenantId}`])
+    const lockKeys = [...tenants].sort().map((t) => `nostro:events:${this.s}:${t}`)
     await this.run(
-      `INSERT INTO ${this.s}.events (id, tenant_id, type, subject_id, payload, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [this.ids(), event.tenantId, event.type, event.subjectId, JSON.stringify(event.payload), this.now()],
+      'SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k',
+      [lockKeys],
     )
+    const nowIso = this.now().toISOString()
+    for (let i = 0; i < events.length; i += 1_000) {
+      const chunk = events.slice(i, i + 1_000).map((event, ordinal) => ({
+        ordinal,
+        id: this.ids(),
+        tenant_id: event.tenantId,
+        type: event.type,
+        subject_id: event.subjectId,
+        payload: JSON.stringify(event.payload),
+        created_at: nowIso,
+      }))
+      await this.run(
+        `INSERT INTO ${this.s}.events (id, tenant_id, type, subject_id, payload, created_at)
+         SELECT id, tenant_id, type, subject_id, payload::jsonb, created_at
+           FROM jsonb_to_recordset($1::jsonb) AS x(
+             ordinal integer, id text, tenant_id text, type text,
+             subject_id text, payload text, created_at timestamptz
+           )
+          ORDER BY ordinal`,
+        [JSON.stringify(chunk)],
+      )
+    }
   }
 
   private async lockMovement(tenantId: string, id: string): Promise<Movement> {
@@ -1100,7 +1137,8 @@ class PgTx extends PgReader implements StoreTx {
 
   async linkInternalTransfer(n: NewInternalTransferLink): Promise<InternalTransferLink> {
     assertValidNewInternalTransferLink(n)
-    const [a, b] = await Promise.all(n.movementIds.map((id) => this.lockMovement(n.tenantId, id))) as [Movement, Movement]
+    const a = await this.lockMovement(n.tenantId, n.movementIds[0])
+    const b = await this.lockMovement(n.tenantId, n.movementIds[1])
     if (a.network !== n.network || b.network !== n.network) {
       throw new ConstraintError('internal_transfer_invalid', 'both movements must be on the transfer network')
     }
@@ -1192,14 +1230,68 @@ class PgTx extends PgReader implements StoreTx {
     // just as the original sequential implementation classified them.
     const unique: { ordinal: number; movement: NewMovement; id: string }[] = []
     const seen = new Set<string>()
-    const entityIds = await Promise.all(batch.map(async (movement) => {
-      const assignment = await this.getAccountEntity(movement.tenantId, movement.network, movement.account)
-      const entityId = movement.entityId ?? assignment?.entityId ?? null
-      if (entityId !== null && await this.getEntity(movement.tenantId, entityId) === null) {
-        throw new ConstraintError('entity_unknown', `entity ${entityId} does not exist in this tenant`)
+
+    // Batch-resolve account->entity assignments for all distinct (tenantId, network, account) tuples
+    const accountKey = (tenantId: string, network: string, account: string) => `${tenantId}\0${network}\0${account}`
+    const accountMap = new Map<string, { tenant_id: string; network: string; account: string }>()
+    for (const m of batch) {
+      if (m.entityId == null) {
+        const k = accountKey(m.tenantId, m.network, m.account)
+        if (!accountMap.has(k)) accountMap.set(k, { tenant_id: m.tenantId, network: m.network, account: m.account })
       }
-      return entityId
-    }))
+    }
+    const assignmentByAccount = new Map<string, string>()
+    if (accountMap.size > 0) {
+      const accountPairs = [...accountMap.values()]
+      for (let i = 0; i < accountPairs.length; i += 1_000) {
+        const chunk = accountPairs.slice(i, i + 1_000)
+        const rows = await this.run<{ tenant_id: string; network: string; account: string; entity_id: string }>(
+          `SELECT ae.tenant_id, ae.network, ae.account, ae.entity_id
+             FROM ${this.s}.account_entities ae
+             JOIN jsonb_to_recordset($1::jsonb) AS x(tenant_id text, network text, account text)
+               ON ae.tenant_id = x.tenant_id AND ae.network = x.network AND ae.account = x.account`,
+          [JSON.stringify(chunk)],
+        )
+        for (const r of rows) {
+          assignmentByAccount.set(accountKey(r.tenant_id, r.network, r.account), r.entity_id)
+        }
+      }
+    }
+
+    const entityIds: (string | null)[] = batch.map((m) =>
+      m.entityId ?? assignmentByAccount.get(accountKey(m.tenantId, m.network, m.account)) ?? null,
+    )
+
+    // Batch-verify all non-null entityIds exist in their respective tenants
+    const entityKey = (tenantId: string, id: string) => `${tenantId}\0${id}`
+    const entityChecks = new Map<string, { tenant_id: string; id: string }>()
+    for (let i = 0; i < batch.length; i++) {
+      const entityId = entityIds[i]
+      if (entityId !== null) {
+        const k = entityKey(batch[i]!.tenantId, entityId)
+        if (!entityChecks.has(k)) entityChecks.set(k, { tenant_id: batch[i]!.tenantId, id: entityId })
+      }
+    }
+    if (entityChecks.size > 0) {
+      const foundEntities = new Set<string>()
+      const checkList = [...entityChecks.values()]
+      for (let i = 0; i < checkList.length; i += 1_000) {
+        const chunk = checkList.slice(i, i + 1_000)
+        const rows = await this.run<{ tenant_id: string; id: string }>(
+          `SELECT e.tenant_id, e.id
+             FROM ${this.s}.entities e
+             JOIN jsonb_to_recordset($1::jsonb) AS x(tenant_id text, id text)
+               ON e.tenant_id = x.tenant_id AND e.id = x.id`,
+          [JSON.stringify(chunk)],
+        )
+        for (const r of rows) foundEntities.add(entityKey(r.tenant_id, r.id))
+      }
+      for (const [k, pair] of entityChecks) {
+        if (!foundEntities.has(k)) {
+          throw new ConstraintError('entity_unknown', `entity ${pair.id} does not exist in this tenant`)
+        }
+      }
+    }
     const inputRows = batch.map((movement, ordinal) => {
       const key = JSON.stringify([movement.tenantId, movement.network, movement.source, movement.externalId])
       const [memoType, memoValue, memoText] = memoColumns(movement.memo)
@@ -1241,42 +1333,52 @@ class PgTx extends PgReader implements StoreTx {
 
     const uniqueOrdinals = new Set(unique.map(({ ordinal }) => ordinal))
     const uniqueRows = inputRows.filter(({ row }) => uniqueOrdinals.has(row.ordinal)).map(({ row }) => row)
-    const insertedRows = await this.run<MovementRow>(
-      `INSERT INTO ${this.s}.movements (
-         id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
-         asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
-         ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
-       )
-       SELECT id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
-              asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value,
-              CASE WHEN memo_text IS NULL THEN NULL ELSE decode(memo_text, 'base64') END,
-              ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
-         FROM jsonb_to_recordset($1::jsonb) AS x(
-           ordinal integer, id text, tenant_id text, network text, source text, external_id text,
-           revision integer, account text, entity_id text, direction text, kind text, asset text, decimals integer,
-           amount numeric, counterparty text, muxed_id numeric, memo_type text, memo_value text,
-           memo_text text, ledger bigint, tx_hash text, operation_id text, occurred_at timestamptz,
-           enrichment text, disposition text, ignored_reason text, created_at timestamptz
+    const insertedRows: MovementRow[] = []
+    for (let i = 0; i < uniqueRows.length; i += 1_000) {
+      const chunk = uniqueRows.slice(i, i + 1_000)
+      const rows = await this.run<MovementRow>(
+        `INSERT INTO ${this.s}.movements (
+           id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
+           asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
+           ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
          )
-        ORDER BY ordinal
-       ON CONFLICT ON CONSTRAINT movements_dedupe DO NOTHING
-       RETURNING *`,
-      [JSON.stringify(uniqueRows)],
-    )
+         SELECT id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
+                asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value,
+                CASE WHEN memo_text IS NULL THEN NULL ELSE decode(memo_text, 'base64') END,
+                ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
+           FROM jsonb_to_recordset($1::jsonb) AS x(
+             ordinal integer, id text, tenant_id text, network text, source text, external_id text,
+             revision integer, account text, entity_id text, direction text, kind text, asset text, decimals integer,
+             amount numeric, counterparty text, muxed_id numeric, memo_type text, memo_value text,
+             memo_text text, ledger bigint, tx_hash text, operation_id text, occurred_at timestamptz,
+             enrichment text, disposition text, ignored_reason text, created_at timestamptz
+           )
+          ORDER BY ordinal
+         ON CONFLICT ON CONSTRAINT movements_dedupe DO NOTHING
+         RETURNING *`,
+        [JSON.stringify(chunk)],
+      )
+      insertedRows.push(...rows)
+    }
 
-    const existingRows = await this.run<MovementRow>(
-      `SELECT m.* FROM ${this.s}.movements m
-       JOIN jsonb_to_recordset($1::jsonb) AS x(
-         tenant_id text, network text, source text, external_id text
-       ) ON m.tenant_id = x.tenant_id AND m.network = x.network
-         AND m.source = x.source AND m.external_id = x.external_id`,
-      [JSON.stringify(unique.map(({ movement }) => ({
+    const existingRows: MovementRow[] = []
+    for (let i = 0; i < unique.length; i += 1_000) {
+      const chunk = unique.slice(i, i + 1_000).map(({ movement }) => ({
         tenant_id: movement.tenantId,
         network: movement.network,
         source: movement.source,
         external_id: movement.externalId,
-      })))],
-    )
+      }))
+      const rows = await this.run<MovementRow>(
+        `SELECT m.* FROM ${this.s}.movements m
+         JOIN jsonb_to_recordset($1::jsonb) AS x(
+           tenant_id text, network text, source text, external_id text
+         ) ON m.tenant_id = x.tenant_id AND m.network = x.network
+           AND m.source = x.source AND m.external_id = x.external_id`,
+        [JSON.stringify(chunk)],
+      )
+      existingRows.push(...rows)
+    }
     const keyOf = (value: Pick<NewMovement, 'tenantId' | 'network' | 'source' | 'externalId'>) =>
       JSON.stringify([value.tenantId, value.network, value.source, value.externalId])
     const storedByKey = new Map(existingRows.map((row) => [keyOf({
@@ -1306,9 +1408,7 @@ class PgTx extends PgReader implements StoreTx {
         conflicts.push({ existing, incoming: movement })
       }
     }
-    for (const m of inserted) {
-      await this.emit(movementRecorded(m))
-    }
+    await this.emitAll(inserted.map(movementRecorded))
     return { inserted, duplicates, conflicts }
   }
 
@@ -1355,104 +1455,251 @@ class PgTx extends PgReader implements StoreTx {
     return toSchedule(row)
   }
 
-  async insertExpectation(n: NewExpectation): Promise<Expectation> {
-    assertValidNewExpectation(n)
-    const taken = () =>
-      new ConstraintError(
-        'expectation_reference_unique',
-        `reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+  async insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]> {
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        assertValidNewExpectation(batch[i]!)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}: ${msg}`)
+        throw new Error(`expectation at index ${i}: ${msg}`)
+      }
+    }
+    if (batch.length === 0) return []
+
+    // Check duplicate references inside the batch
+    const seenRefs = new Set<string>()
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i]!
+      const refKey = `${n.tenantId}\0${n.reference}`
+      if (seenRefs.has(refKey)) {
+        throw new ConstraintError(
+          'expectation_reference_unique',
+          `expectation at index ${i}: reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+        )
+      }
+      seenRefs.add(refKey)
+    }
+
+    // Check existing references in one query per chunk
+    const existingRefs = new Set<string>()
+    for (let i = 0; i < batch.length; i += 1_000) {
+      const chunk = batch.slice(i, i + 1_000).map((n) => ({ tenant_id: n.tenantId, reference: n.reference }))
+      const rows = await this.run<{ tenant_id: string; reference: string }>(
+        `SELECT e.tenant_id, e.reference
+           FROM ${this.s}.expectations e
+           JOIN jsonb_to_recordset($1::jsonb) AS x(tenant_id text, reference text)
+             ON e.tenant_id = x.tenant_id AND e.reference = x.reference`,
+        [JSON.stringify(chunk)],
       )
-    if ((await this.getExpectationByReference(n.tenantId, n.reference)) !== null) throw taken()
-
-    await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:muxed:${this.s}:${n.tenantId}:${n.account}`])
-    let muxedId: bigint | null
-    if (n.muxedId === 'issue') {
-      const rows = await this.run<{ max: string | null }>(`SELECT max(muxed_id)::text AS max FROM ${this.s}.expectations WHERE tenant_id = $1 AND account = $2 AND muxed_id IS NOT NULL`, [n.tenantId, n.account])
-      const max = rows[0]?.max == null ? 0n : BigInt(rows[0].max)
-      muxedId = issueMuxedId(max)
-    } else {
-      muxedId = n.muxedId ?? null
+      for (const r of rows) existingRefs.add(`${r.tenant_id}\0${r.reference}`)
     }
-    if (muxedId !== null) {
-      const rows = await this.run<{ id: string }>(`SELECT id FROM ${this.s}.expectations WHERE tenant_id = $1 AND account = $2 AND muxed_id = $3`, [n.tenantId, n.account, muxedId.toString()])
-      if (rows.length > 0) throw new ConstraintError('expectation_muxed_id_unique', `muxed id ${muxedId.toString()} is already used on account ${n.account}`)
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i]!
+      if (existingRefs.has(`${n.tenantId}\0${n.reference}`)) {
+        throw new ConstraintError(
+          'expectation_reference_unique',
+          `expectation at index ${i}: reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+        )
+      }
     }
 
-    const [memoType, memoValue, memoText] = memoColumns(n.memo)
-    const now = this.now()
+    // Resolve muxedId per (tenantId, account) when any item uses muxedId
+    const muxedAccounts = new Map<string, { tenantId: string; account: string }>()
+    for (const n of batch) {
+      if (n.muxedId != null) {
+        const k = `${n.tenantId}\0${n.account}`
+        if (!muxedAccounts.has(k)) muxedAccounts.set(k, { tenantId: n.tenantId, account: n.account })
+      }
+    }
+    const maxMuxedByAccount = new Map<string, bigint>()
+    const usedMuxed = new Set<string>()
+    if (muxedAccounts.size > 0) {
+      const lockKeys = [...muxedAccounts.values()]
+        .map((a) => `nostro:muxed:${this.s}:${a.tenantId}:${a.account}`)
+        .sort()
+      await this.run('SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k', [lockKeys])
+      const acctList = [...muxedAccounts.values()].map((a) => ({ tenant_id: a.tenantId, account: a.account }))
+      if (batch.some((n) => n.muxedId === 'issue')) {
+        const rows = await this.run<{ tenant_id: string; account: string; max: string | null }>(
+          `SELECT x.tenant_id, x.account, max(e.muxed_id)::text AS max
+             FROM jsonb_to_recordset($1::jsonb) AS x(tenant_id text, account text)
+             LEFT JOIN ${this.s}.expectations e
+               ON e.tenant_id = x.tenant_id AND e.account = x.account AND e.muxed_id IS NOT NULL
+            GROUP BY x.tenant_id, x.account`,
+          [JSON.stringify(acctList)],
+        )
+        for (const r of rows) {
+          maxMuxedByAccount.set(`${r.tenant_id}\0${r.account}`, r.max == null ? 0n : BigInt(r.max))
+        }
+      }
+      const explicitMuxed = batch
+        .filter((n) => typeof n.muxedId === 'bigint')
+        .map((n) => ({ tenant_id: n.tenantId, account: n.account, muxed_id: (n.muxedId as bigint).toString() }))
+      if (explicitMuxed.length > 0) {
+        const rows = await this.run<{ tenant_id: string; account: string; muxed_id: string }>(
+          `SELECT e.tenant_id, e.account, e.muxed_id::text AS muxed_id
+             FROM ${this.s}.expectations e
+             JOIN jsonb_to_recordset($1::jsonb) AS x(tenant_id text, account text, muxed_id text)
+               ON e.tenant_id = x.tenant_id AND e.account = x.account AND e.muxed_id = x.muxed_id::numeric`,
+          [JSON.stringify(explicitMuxed)],
+        )
+        for (const r of rows) usedMuxed.add(`${r.tenant_id}\0${r.account}\0${r.muxed_id}`)
+      }
+    }
 
-    // Resolve fingerprintSuffix: 'allocate' picks the lowest free value.
-    let fingerprintSuffix: bigint | null = null
-    if (n.fingerprintSuffix === 'allocate') {
-      await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:fingerprint:${this.s}:${n.tenantId}:${n.account}:${n.amount.asset}`])
-      const rows = await this.run<{ fingerprint_suffix: string }>(
-        `SELECT fingerprint_suffix FROM ${this.s}.expectations
-          WHERE tenant_id = $1 AND account = $2 AND asset = $3
-            AND status = 'open' AND fingerprint_suffix IS NOT NULL
-          ORDER BY fingerprint_suffix::numeric`,
-        [n.tenantId, n.account, n.amount.asset],
+    // Resolve fingerprintSuffix when any item uses fingerprintSuffix
+    const fpBuckets = new Map<string, { tenantId: string; account: string; asset: string }>()
+    for (const n of batch) {
+      if (n.fingerprintSuffix === 'allocate') {
+        const k = `${n.tenantId}\0${n.account}\0${n.amount.asset}`
+        if (!fpBuckets.has(k)) fpBuckets.set(k, { tenantId: n.tenantId, account: n.account, asset: n.amount.asset })
+      }
+    }
+    const takenFpByBucket = new Map<string, Set<bigint>>()
+    if (fpBuckets.size > 0) {
+      const lockKeys = [...fpBuckets.values()]
+        .map((b) => `nostro:fingerprint:${this.s}:${b.tenantId}:${b.account}:${b.asset}`)
+        .sort()
+      await this.run('SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k', [lockKeys])
+      const bucketList = [...fpBuckets.values()].map((b) => ({ tenant_id: b.tenantId, account: b.account, asset: b.asset }))
+      const rows = await this.run<{ tenant_id: string; account: string; asset: string; fingerprint_suffix: string }>(
+        `SELECT e.tenant_id, e.account, e.asset, e.fingerprint_suffix::text AS fingerprint_suffix
+           FROM ${this.s}.expectations e
+           JOIN jsonb_to_recordset($1::jsonb) AS x(tenant_id text, account text, asset text)
+             ON e.tenant_id = x.tenant_id AND e.account = x.account AND e.asset = x.asset
+          WHERE e.status = 'open' AND e.fingerprint_suffix IS NOT NULL`,
+        [JSON.stringify(bucketList)],
       )
-      const taken = new Set(rows.map((r) => BigInt(r.fingerprint_suffix)))
-      let candidate = 1n
-      while (taken.has(candidate)) candidate++
-      fingerprintSuffix = candidate
-    } else if (n.fingerprintSuffix != null) {
-      fingerprintSuffix = n.fingerprintSuffix
+      for (const r of rows) {
+        const k = `${r.tenant_id}\0${r.account}\0${r.asset}`
+        let set = takenFpByBucket.get(k)
+        if (!set) {
+          set = new Set()
+          takenFpByBucket.set(k, set)
+        }
+        set.add(BigInt(r.fingerprint_suffix))
+      }
     }
 
-    const savepoint = `nostro_${++this.savepoints}`
-    await this.run(`SAVEPOINT ${savepoint}`)
-    try {
-      const [row] = await this.run<ExpectationRow>(
+    const now = this.now().toISOString()
+    const rowsToInsert = batch.map((n, ordinal) => {
+      let muxedId: bigint | null
+      if (n.muxedId === 'issue') {
+        const ak = `${n.tenantId}\0${n.account}`
+        const currentMax = maxMuxedByAccount.get(ak) ?? 0n
+        muxedId = issueMuxedId(currentMax)
+        maxMuxedByAccount.set(ak, muxedId)
+      } else {
+        muxedId = n.muxedId ?? null
+      }
+      if (muxedId !== null) {
+        const mk = `${n.tenantId}\0${n.account}\0${muxedId.toString()}`
+        if (usedMuxed.has(mk)) {
+          throw new ConstraintError(
+            'expectation_muxed_id_unique',
+            `expectation at index ${ordinal}: muxed id ${muxedId.toString()} is already used on account ${n.account}`,
+          )
+        }
+        usedMuxed.add(mk)
+      }
+
+      let fingerprintSuffix: bigint | null = null
+      if (n.fingerprintSuffix === 'allocate') {
+        const bk = `${n.tenantId}\0${n.account}\0${n.amount.asset}`
+        let taken = takenFpByBucket.get(bk)
+        if (!taken) {
+          taken = new Set()
+          takenFpByBucket.set(bk, taken)
+        }
+        let candidate = 1n
+        while (taken.has(candidate)) candidate++
+        taken.add(candidate)
+        fingerprintSuffix = candidate
+      } else if (n.fingerprintSuffix != null) {
+        fingerprintSuffix = n.fingerprintSuffix
+      }
+
+      const [memoType, memoValue, memoText] = memoColumns(n.memo)
+      return {
+        ordinal,
+        id: this.ids(),
+        tenant_id: n.tenantId,
+        reference: n.reference,
+        account: n.account,
+        direction: n.direction ?? 'credit',
+        asset: n.amount.asset,
+        decimals: n.amount.decimals,
+        amount: n.amount.raw.toString(),
+        muxed_id: muxedId == null ? null : muxedId.toString(),
+        memo_type: memoType,
+        memo_value: memoValue,
+        memo_text: memoText === null ? null : memoText.toString('base64'),
+        payers: [...(n.payers ?? [])],
+        due_at: n.dueAt == null ? null : n.dueAt.toISOString(),
+        expires_at: n.expiresAt == null ? null : n.expiresAt.toISOString(),
+        status: 'open',
+        metadata: JSON.stringify(n.metadata ?? {}),
+        fingerprint_suffix: fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
+        created_at: now,
+        updated_at: now,
+      }
+    })
+
+    const createdRows: ExpectationRow[] = []
+    for (let i = 0; i < rowsToInsert.length; i += 1_000) {
+      const chunk = rowsToInsert.slice(i, i + 1_000)
+      const inserted = await this.run<ExpectationRow>(
         `INSERT INTO ${this.s}.expectations (
            id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
            memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata,
            fingerprint_suffix, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'open', $16, $17, $18, $18)
+         )
+         SELECT id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
+                memo_type, memo_value,
+                CASE WHEN memo_text IS NULL THEN NULL ELSE decode(memo_text, 'base64') END,
+                payers, due_at, expires_at, status, metadata::jsonb, fingerprint_suffix, created_at, updated_at
+           FROM jsonb_to_recordset($1::jsonb) AS x(
+             ordinal integer, id text, tenant_id text, reference text, account text, direction text,
+             asset text, decimals integer, amount numeric, muxed_id numeric,
+             memo_type text, memo_value text, memo_text text, payers text[],
+             due_at timestamptz, expires_at timestamptz, status text, metadata text,
+             fingerprint_suffix numeric, created_at timestamptz, updated_at timestamptz
+           )
+          ORDER BY ordinal
          RETURNING *`,
-        [
-          this.ids(),
-          n.tenantId,
-          n.reference,
-          n.account,
-          n.direction ?? 'credit',
-          n.amount.asset,
-          n.amount.decimals,
-          n.amount.raw.toString(),
-          muxedId == null ? null : muxedId.toString(),
-          memoType,
-          memoValue,
-          memoText,
-          [...(n.payers ?? [])],
-          n.dueAt ?? null,
-          n.expiresAt ?? null,
-          JSON.stringify(n.metadata ?? {}),
-          fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
-          now,
-        ],
+        [JSON.stringify(chunk)],
       )
-      await this.run(`RELEASE SAVEPOINT ${savepoint}`)
-      for (const normalized of expectationReferenceKeys(n.reference, n.memo)) {
-        await this.run(
-          `INSERT INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id)
-           VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-          [n.tenantId, normalized, row!.id],
-        )
-      }
-      const exp = toExpectation(row!)
-      await this.emit(expectationCreated(exp))
-      return exp
-    } catch (err) {
-      await this.run(`ROLLBACK TO SAVEPOINT ${savepoint}`)
-      if (isUniqueViolation(err, 'expectations_reference_unique')) throw taken()
-      if (isUniqueViolation(err, 'expectation_muxed_id_unique')) {
-        throw new ConstraintError(
-          'expectation_muxed_id_unique',
-          `muxed id ${muxedId!.toString()} is already used on account ${n.account}`,
-        )
-      }
-      throw err
+      createdRows.push(...inserted)
     }
+
+    const indexRows: { tenant_id: string; normalized: string; expectation_id: string }[] = []
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i]!
+      const id = createdRows[i]!.id
+      for (const normalized of expectationReferenceKeys(n.reference, n.memo)) {
+        indexRows.push({ tenant_id: n.tenantId, normalized, expectation_id: id })
+      }
+    }
+    for (let i = 0; i < indexRows.length; i += 1_000) {
+      const chunk = indexRows.slice(i, i + 1_000)
+      await this.run(
+        `INSERT INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id)
+         SELECT tenant_id, normalized, expectation_id
+           FROM jsonb_to_recordset($1::jsonb) AS x(tenant_id text, normalized text, expectation_id text)
+         ON CONFLICT DO NOTHING`,
+        [JSON.stringify(chunk)],
+      )
+    }
+
+    const created = createdRows.map(toExpectation)
+    await this.emitAll(created.map(expectationCreated))
+    return created
+  }
+
+  async insertExpectation(n: NewExpectation): Promise<Expectation> {
+    const [created] = await this.insertExpectations([n])
+    return created!
   }
 
   async cancelExpectation(tenantId: string, id: string, reason: string): Promise<Expectation> {

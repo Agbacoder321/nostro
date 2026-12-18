@@ -81,6 +81,7 @@ import {
   ConstraintError,
   NotFoundError,
   TransactionClosedError,
+  ValidationError,
   assertValidNewAccountEntity,
   assertValidNewAccountOpening,
   assertValidNewAllocation,
@@ -237,6 +238,37 @@ class Where {
   toString(): string {
     return this.clauses.length === 0 ? '' : ` WHERE ${this.clauses.join(' AND ')}`
   }
+}
+
+const MAX_MYSQL_BATCH_ROWS = 1_000
+const MAX_MYSQL_BATCH_BYTES = 2 * 1024 * 1024
+
+function estimateRowBytes(row: readonly unknown[]): number {
+  let bytes = 32
+  for (const v of row) {
+    if (typeof v === 'string') bytes += Buffer.byteLength(v, 'utf8') + 4
+    else if (Buffer.isBuffer(v)) bytes += v.length + 4
+    else bytes += 16
+  }
+  return bytes
+}
+
+function chunkMysqlRows<R extends readonly unknown[]>(rows: readonly R[]): R[][] {
+  const chunks: R[][] = []
+  let current: R[] = []
+  let currentBytes = 0
+  for (const row of rows) {
+    const rowBytes = estimateRowBytes(row)
+    if (current.length > 0 && (current.length >= MAX_MYSQL_BATCH_ROWS || currentBytes + rowBytes > MAX_MYSQL_BATCH_BYTES)) {
+      chunks.push(current)
+      current = []
+      currentBytes = 0
+    }
+    current.push(row)
+    currentBytes += rowBytes
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks
 }
 
 function valuesSql(rows: readonly (readonly unknown[])[]): { sql: string; params: unknown[] } {
@@ -803,11 +835,31 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   private async emit(event: NewOutboxEvent | null): Promise<void> {
     if (event === null) return
-    await this.lockTenant(`nostro:events:${this.s}:${event.tenantId}`)
-    await this.run(
-      `INSERT INTO ${this.s}.events (id, tenant_id, type, subject_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      [this.ids(), event.tenantId, event.type, event.subjectId, JSON.stringify(event.payload), this.now()],
-    )
+    await this.emitAll([event])
+  }
+
+  private async emitAll(events: readonly NewOutboxEvent[]): Promise<void> {
+    if (events.length === 0) return
+    const tenants = [...new Set(events.map((e) => e.tenantId))].sort()
+    for (const tenantId of tenants) {
+      await this.lockTenant(`nostro:events:${this.s}:${tenantId}`)
+    }
+    const now = this.now()
+    const rows = events.map((event) => [
+      this.ids(),
+      event.tenantId,
+      event.type,
+      event.subjectId,
+      JSON.stringify(event.payload),
+      now,
+    ])
+    for (const chunk of chunkMysqlRows(rows)) {
+      const insert = valuesSql(chunk)
+      await this.run(
+        `INSERT INTO ${this.s}.events (id, tenant_id, type, subject_id, payload, created_at) VALUES ${insert.sql}`,
+        insert.params,
+      )
+    }
   }
 
   private async lockMovement(tenantId: string, id: string): Promise<Movement> {
@@ -1069,7 +1121,8 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async linkInternalTransfer(n: NewInternalTransferLink): Promise<InternalTransferLink> {
     assertValidNewInternalTransferLink(n)
-    const [a, b] = await Promise.all(n.movementIds.map((id) => this.lockMovement(n.tenantId, id))) as [Movement, Movement]
+    const a = await this.lockMovement(n.tenantId, n.movementIds[0])
+    const b = await this.lockMovement(n.tenantId, n.movementIds[1])
     if (a.network !== n.network || b.network !== n.network) {
       throw new ConstraintError('internal_transfer_invalid', 'both movements must be on the transfer network')
     }
@@ -1150,14 +1203,65 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
     const unique: { ordinal: number; movement: NewMovement; id: string }[] = []
     const seen = new Set<string>()
-    const entityIds = await Promise.all(batch.map(async (movement) => {
-      const assignment = await this.getAccountEntity(movement.tenantId, movement.network, movement.account)
-      const entityId = movement.entityId ?? assignment?.entityId ?? null
-      if (entityId !== null && await this.getEntity(movement.tenantId, entityId) === null) {
-        throw new ConstraintError('entity_unknown', `entity ${entityId} does not exist in this tenant`)
+
+    // Batch-resolve account->entity assignments for all distinct (tenantId, network, account) tuples
+    const accountKey = (tenantId: string, network: string, account: string) => `${tenantId}\0${network}\0${account}`
+    const accountTuples = new Map<string, [string, string, string]>()
+    for (const m of batch) {
+      if (m.entityId == null) {
+        const k = accountKey(m.tenantId, m.network, m.account)
+        if (!accountTuples.has(k)) accountTuples.set(k, [m.tenantId, m.network, m.account])
       }
-      return entityId
-    }))
+    }
+    const assignmentByAccount = new Map<string, string>()
+    if (accountTuples.size > 0) {
+      const tupleList = [...accountTuples.values()]
+      for (let i = 0; i < tupleList.length; i += MAX_MYSQL_BATCH_ROWS) {
+        const chunk = tupleList.slice(i, i + MAX_MYSQL_BATCH_ROWS)
+        const tuples = tupleIn(chunk)
+        const rows = await this.run<{ tenant_id: string; network: string; account: string; entity_id: string }>(
+          `SELECT tenant_id, network, account, entity_id FROM ${this.s}.account_entities
+            WHERE (tenant_id, network, account) IN (${tuples.sql})`,
+          tuples.params,
+        )
+        for (const r of rows) {
+          assignmentByAccount.set(accountKey(r.tenant_id, r.network, r.account), r.entity_id)
+        }
+      }
+    }
+
+    const entityIds: (string | null)[] = batch.map((m) =>
+      m.entityId ?? assignmentByAccount.get(accountKey(m.tenantId, m.network, m.account)) ?? null,
+    )
+
+    // Batch-verify all non-null entityIds exist in their respective tenants
+    const entityKey = (tenantId: string, id: string) => `${tenantId}\0${id}`
+    const entityChecks = new Map<string, [string, string]>()
+    for (let i = 0; i < batch.length; i++) {
+      const entityId = entityIds[i]
+      if (entityId !== null) {
+        const k = entityKey(batch[i]!.tenantId, entityId)
+        if (!entityChecks.has(k)) entityChecks.set(k, [batch[i]!.tenantId, entityId])
+      }
+    }
+    if (entityChecks.size > 0) {
+      const foundEntities = new Set<string>()
+      const checkList = [...entityChecks.values()]
+      for (let i = 0; i < checkList.length; i += MAX_MYSQL_BATCH_ROWS) {
+        const chunk = checkList.slice(i, i + MAX_MYSQL_BATCH_ROWS)
+        const tuples = tupleIn(chunk)
+        const rows = await this.run<{ tenant_id: string; id: string }>(
+          `SELECT tenant_id, id FROM ${this.s}.entities WHERE (tenant_id, id) IN (${tuples.sql})`,
+          tuples.params,
+        )
+        for (const r of rows) foundEntities.add(entityKey(r.tenant_id, r.id))
+      }
+      for (const [k, pair] of entityChecks) {
+        if (!foundEntities.has(k)) {
+          throw new ConstraintError('entity_unknown', `entity ${pair[1]} does not exist in this tenant`)
+        }
+      }
+    }
     const inputRows = batch.map((movement, ordinal) => {
       const key = JSON.stringify([movement.tenantId, movement.network, movement.source, movement.externalId])
       const [memoType, memoValue, memoText] = memoColumns(movement.memo)
@@ -1199,21 +1303,23 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
     const uniqueOrdinals = new Set(unique.map(({ ordinal }) => ordinal))
     const uniqueRows = inputRows.filter(({ ordinal }) => uniqueOrdinals.has(ordinal)).map(({ row }) => row)
-    const insert = valuesSql(uniqueRows)
-    await this.run(
-      `INSERT INTO ${this.s}.movements (
-         id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
-         asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
-         ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
-       ) VALUES ${insert.sql}
-       ON DUPLICATE KEY UPDATE id = id`,
-      insert.params,
-    )
+    for (const chunk of chunkMysqlRows(uniqueRows)) {
+      const insert = valuesSql(chunk)
+      await this.run(
+        `INSERT INTO ${this.s}.movements (
+           id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind,
+           asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text,
+           ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at
+         ) VALUES ${insert.sql}
+         ON DUPLICATE KEY UPDATE id = id`,
+        insert.params,
+      )
+    }
 
     const keys = unique.map(({ movement }) => [movement.tenantId, movement.network, movement.source, movement.externalId])
     const existingRows: MovementRow[] = []
-    for (let i = 0; i < keys.length; i += 200) {
-      const chunk = keys.slice(i, i + 200)
+    for (let i = 0; i < keys.length; i += MAX_MYSQL_BATCH_ROWS) {
+      const chunk = keys.slice(i, i + MAX_MYSQL_BATCH_ROWS)
       if (chunk.length === 0) continue
       const tuples = tupleIn(chunk)
       existingRows.push(...await this.run<MovementRow>(
@@ -1246,9 +1352,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
         conflicts.push({ existing, incoming: movement })
       }
     }
-    for (const m of inserted) {
-      await this.emit(movementRecorded(m))
-    }
+    await this.emitAll(inserted.map(movementRecorded))
     return { inserted, duplicates, conflicts }
   }
 
@@ -1312,109 +1416,240 @@ class MysqlTx extends MysqlReader implements StoreTx {
     return toDecisionRecord(row!)
   }
 
-  async insertExpectation(n: NewExpectation): Promise<Expectation> {
-    assertValidNewExpectation(n)
-    const taken = () =>
-      new ConstraintError(
-        'expectation_reference_unique',
-        `reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+  async insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]> {
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        assertValidNewExpectation(batch[i]!)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}: ${msg}`)
+        throw new Error(`expectation at index ${i}: ${msg}`)
+      }
+    }
+    if (batch.length === 0) return []
+
+    const seenRefs = new Set<string>()
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i]!
+      const refKey = `${n.tenantId}\0${n.reference}`
+      if (seenRefs.has(refKey)) {
+        throw new ConstraintError(
+          'expectation_reference_unique',
+          `expectation at index ${i}: reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+        )
+      }
+      seenRefs.add(refKey)
+    }
+
+    const existingRefs = new Set<string>()
+    for (let i = 0; i < batch.length; i += MAX_MYSQL_BATCH_ROWS) {
+      const chunk = batch.slice(i, i + MAX_MYSQL_BATCH_ROWS).map((n) => [n.tenantId, n.reference])
+      const tuples = tupleIn(chunk)
+      const rows = await this.run<{ tenant_id: string; reference: string }>(
+        `SELECT tenant_id, reference FROM ${this.s}.expectations WHERE (tenant_id, reference) IN (${tuples.sql})`,
+        tuples.params,
       )
-    if ((await this.getExpectationByReference(n.tenantId, n.reference)) !== null) throw taken()
-
-    await this.lockTenant(`nostro:muxed:${this.s}:${n.tenantId}:${n.account}`)
-    let muxedId: bigint | null
-    if (n.muxedId === 'issue') {
-      const rows = await this.run<{ max: string | null }>(`SELECT CAST(MAX(muxed_id) AS CHAR) AS max FROM ${this.s}.expectations WHERE tenant_id = ? AND account = ? AND muxed_id IS NOT NULL`, [n.tenantId, n.account])
-      const max = rows[0]?.max == null ? 0n : BigInt(rows[0].max)
-      muxedId = issueMuxedId(max)
-    } else {
-      muxedId = n.muxedId ?? null
+      for (const r of rows) existingRefs.add(`${r.tenant_id}\0${r.reference}`)
     }
-    if (muxedId !== null) {
-      const rows = await this.run<{ id: string }>(`SELECT id FROM ${this.s}.expectations WHERE tenant_id = ? AND account = ? AND muxed_id = ?`, [n.tenantId, n.account, muxedId.toString()])
-      if (rows.length > 0) throw new ConstraintError('expectation_muxed_id_unique', `muxed id ${muxedId.toString()} is already used on account ${n.account}`)
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i]!
+      if (existingRefs.has(`${n.tenantId}\0${n.reference}`)) {
+        throw new ConstraintError(
+          'expectation_reference_unique',
+          `expectation at index ${i}: reference ${JSON.stringify(n.reference)} already exists in this tenant`,
+        )
+      }
     }
 
-    const [memoType, memoValue, memoText] = memoColumns(n.memo)
+    const muxedAccounts = new Map<string, { tenantId: string; account: string }>()
+    for (const n of batch) {
+      if (n.muxedId != null) {
+        const k = `${n.tenantId}\0${n.account}`
+        if (!muxedAccounts.has(k)) muxedAccounts.set(k, { tenantId: n.tenantId, account: n.account })
+      }
+    }
+    const maxMuxedByAccount = new Map<string, bigint>()
+    const usedMuxed = new Set<string>()
+    if (muxedAccounts.size > 0) {
+      const sortedAccounts = [...muxedAccounts.values()].sort((a, b) =>
+        `${a.tenantId}\0${a.account}`.localeCompare(`${b.tenantId}\0${b.account}`),
+      )
+      for (const a of sortedAccounts) {
+        await this.lockTenant(`nostro:muxed:${this.s}:${a.tenantId}:${a.account}`)
+      }
+      if (batch.some((n) => n.muxedId === 'issue')) {
+        const tuples = tupleIn(sortedAccounts.map((a) => [a.tenantId, a.account]))
+        const rows = await this.run<{ tenant_id: string; account: string; max: string | null }>(
+          `SELECT tenant_id, account, CAST(MAX(muxed_id) AS CHAR) AS max
+             FROM ${this.s}.expectations
+            WHERE (tenant_id, account) IN (${tuples.sql}) AND muxed_id IS NOT NULL
+            GROUP BY tenant_id, account`,
+          tuples.params,
+        )
+        for (const r of rows) {
+          maxMuxedByAccount.set(`${r.tenant_id}\0${r.account}`, r.max == null ? 0n : BigInt(r.max))
+        }
+      }
+      const explicitMuxed = batch
+        .filter((n) => typeof n.muxedId === 'bigint')
+        .map((n) => [n.tenantId, n.account, (n.muxedId as bigint).toString()])
+      if (explicitMuxed.length > 0) {
+        const tuples = tupleIn(explicitMuxed)
+        const rows = await this.run<{ tenant_id: string; account: string; muxed_id: string }>(
+          `SELECT tenant_id, account, CAST(muxed_id AS CHAR) AS muxed_id
+             FROM ${this.s}.expectations
+            WHERE (tenant_id, account, muxed_id) IN (${tuples.sql})`,
+          tuples.params,
+        )
+        for (const r of rows) usedMuxed.add(`${r.tenant_id}\0${r.account}\0${r.muxed_id}`)
+      }
+    }
+
+    const fpBuckets = new Map<string, { tenantId: string; account: string; asset: string }>()
+    for (const n of batch) {
+      if (n.fingerprintSuffix === 'allocate') {
+        const k = `${n.tenantId}\0${n.account}\0${n.amount.asset}`
+        if (!fpBuckets.has(k)) fpBuckets.set(k, { tenantId: n.tenantId, account: n.account, asset: n.amount.asset })
+      }
+    }
+    const takenFpByBucket = new Map<string, Set<bigint>>()
+    if (fpBuckets.size > 0) {
+      const sortedBuckets = [...fpBuckets.values()].sort((a, b) =>
+        `${a.tenantId}\0${a.account}\0${a.asset}`.localeCompare(`${b.tenantId}\0${b.account}\0${b.asset}`),
+      )
+      for (const b of sortedBuckets) {
+        await this.lockTenant(`nostro:fingerprint:${this.s}:${b.tenantId}:${b.account}:${b.asset}`)
+      }
+      const tuples = tupleIn(sortedBuckets.map((b) => [b.tenantId, b.account, b.asset]))
+      const rows = await this.run<{ tenant_id: string; account: string; asset: string; fingerprint_suffix: string }>(
+        `SELECT tenant_id, account, asset, CAST(fingerprint_suffix AS CHAR) AS fingerprint_suffix
+           FROM ${this.s}.expectations
+          WHERE (tenant_id, account, asset) IN (${tuples.sql})
+            AND status = 'open' AND fingerprint_suffix IS NOT NULL`,
+        tuples.params,
+      )
+      for (const r of rows) {
+        const k = `${r.tenant_id}\0${r.account}\0${r.asset}`
+        let set = takenFpByBucket.get(k)
+        if (!set) {
+          set = new Set()
+          takenFpByBucket.set(k, set)
+        }
+        set.add(BigInt(r.fingerprint_suffix))
+      }
+    }
+
     const now = this.now()
+    const ids: string[] = []
+    const rowsToInsert = batch.map((n, ordinal) => {
+      let muxedId: bigint | null
+      if (n.muxedId === 'issue') {
+        const ak = `${n.tenantId}\0${n.account}`
+        const currentMax = maxMuxedByAccount.get(ak) ?? 0n
+        muxedId = issueMuxedId(currentMax)
+        maxMuxedByAccount.set(ak, muxedId)
+      } else {
+        muxedId = n.muxedId ?? null
+      }
+      if (muxedId !== null) {
+        const mk = `${n.tenantId}\0${n.account}\0${muxedId.toString()}`
+        if (usedMuxed.has(mk)) {
+          throw new ConstraintError(
+            'expectation_muxed_id_unique',
+            `expectation at index ${ordinal}: muxed id ${muxedId.toString()} is already used on account ${n.account}`,
+          )
+        }
+        usedMuxed.add(mk)
+      }
 
-    let fingerprintSuffix: bigint | null = null
-    if (n.fingerprintSuffix === 'allocate') {
-      await this.lockTenant(`nostro:fingerprint:${this.s}:${n.tenantId}:${n.account}:${n.amount.asset}`)
-      const rows = await this.run<{ fingerprint_suffix: string }>(
-        `SELECT fingerprint_suffix FROM ${this.s}.expectations
-          WHERE tenant_id = ? AND account = ? AND asset = ?
-            AND status = 'open' AND fingerprint_suffix IS NOT NULL
-          ORDER BY fingerprint_suffix`,
-        [n.tenantId, n.account, n.amount.asset],
-      )
-      const taken = new Set(rows.map((r) => BigInt(r.fingerprint_suffix)))
-      let candidate = 1n
-      while (taken.has(candidate)) candidate++
-      fingerprintSuffix = candidate
-    } else if (n.fingerprintSuffix != null) {
-      fingerprintSuffix = n.fingerprintSuffix
-    }
+      let fingerprintSuffix: bigint | null = null
+      if (n.fingerprintSuffix === 'allocate') {
+        const bk = `${n.tenantId}\0${n.account}\0${n.amount.asset}`
+        let taken = takenFpByBucket.get(bk)
+        if (!taken) {
+          taken = new Set()
+          takenFpByBucket.set(bk, taken)
+        }
+        let candidate = 1n
+        while (taken.has(candidate)) candidate++
+        taken.add(candidate)
+        fingerprintSuffix = candidate
+      } else if (n.fingerprintSuffix != null) {
+        fingerprintSuffix = n.fingerprintSuffix
+      }
 
-    const id = this.ids()
-    const savepoint = `nostro_${++this.savepoints}`
-    await this.run(`SAVEPOINT ${savepoint}`)
-    try {
+      const [memoType, memoValue, memoText] = memoColumns(n.memo)
+      const id = this.ids()
+      ids.push(id)
+      return [
+        id,
+        n.tenantId,
+        n.reference,
+        n.account,
+        n.direction ?? 'credit',
+        n.amount.asset,
+        n.amount.decimals,
+        n.amount.raw.toString(),
+        muxedId == null ? null : muxedId.toString(),
+        memoType,
+        memoValue,
+        memoText,
+        JSON.stringify([...(n.payers ?? [])]),
+        n.dueAt ?? null,
+        n.expiresAt ?? null,
+        'open',
+        JSON.stringify(n.metadata ?? {}),
+        fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
+        now,
+        now,
+      ] as const
+    })
+
+    for (const chunk of chunkMysqlRows(rowsToInsert)) {
+      const insert = valuesSql(chunk)
       await this.run(
         `INSERT INTO ${this.s}.expectations (
            id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id,
            memo_type, memo_value, memo_text, payers, due_at, expires_at, status, metadata,
            fingerprint_suffix, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
-        [
-          id,
-          n.tenantId,
-          n.reference,
-          n.account,
-          n.direction ?? 'credit',
-          n.amount.asset,
-          n.amount.decimals,
-          n.amount.raw.toString(),
-          muxedId == null ? null : muxedId.toString(),
-          memoType,
-          memoValue,
-          memoText,
-          JSON.stringify([...(n.payers ?? [])]),
-          n.dueAt ?? null,
-          n.expiresAt ?? null,
-          JSON.stringify(n.metadata ?? {}),
-          fingerprintSuffix == null ? null : fingerprintSuffix.toString(),
-          now,
-          now,
-        ],
+         ) VALUES ${insert.sql}`,
+        insert.params,
       )
-      for (const normalized of expectationReferenceKeys(n.reference, n.memo)) {
-        await this.run(
-          `INSERT IGNORE INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id)
-           VALUES (?, ?, ?)`,
-          [n.tenantId, normalized, id],
-        )
-      }
-      await this.run(`RELEASE SAVEPOINT ${savepoint}`)
-    } catch (err) {
-      await this.run(`ROLLBACK TO SAVEPOINT ${savepoint}`)
-      await this.run(`RELEASE SAVEPOINT ${savepoint}`)
-      if (isUniqueViolation(err, 'expectations_reference_unique')) throw taken()
-      if (isUniqueViolation(err, 'expectation_muxed_id_unique') || errorInfo(err).message.includes('muxed id')) {
-        throw new ConstraintError(
-          'expectation_muxed_id_unique',
-          `muxed id ${muxedId!.toString()} is already used on account ${n.account}`,
-        )
-      }
-      if (isUniqueViolation(err, 'expectations_fingerprint')) {
-        throw new ConstraintError('expectation_fingerprint_unique', 'that amount suffix is already used on this account and asset')
-      }
-      throw err
     }
-    const [row] = await this.run<ExpectationRow>(`SELECT * FROM ${this.s}.expectations WHERE id = ?`, [id])
-    const exp = toExpectation(row!)
-    await this.emit(expectationCreated(exp))
-    return exp
+
+    const indexRows: [string, string, string][] = []
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i]!
+      const id = ids[i]!
+      for (const normalized of expectationReferenceKeys(n.reference, n.memo)) {
+        indexRows.push([n.tenantId, normalized, id])
+      }
+    }
+    for (const chunk of chunkMysqlRows(indexRows)) {
+      const insert = valuesSql(chunk)
+      await this.run(
+        `INSERT IGNORE INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id)
+         VALUES ${insert.sql}`,
+        insert.params,
+      )
+    }
+
+    const createdRows: ExpectationRow[] = []
+    for (let i = 0; i < ids.length; i += MAX_MYSQL_BATCH_ROWS) {
+      const chunk = ids.slice(i, i + MAX_MYSQL_BATCH_ROWS)
+      createdRows.push(...await this.run<ExpectationRow>(
+        `SELECT * FROM ${this.s}.expectations WHERE id IN (?) ORDER BY seq`,
+        [chunk],
+      ))
+    }
+    const created = createdRows.map(toExpectation)
+    await this.emitAll(created.map(expectationCreated))
+    return created
+  }
+
+  async insertExpectation(n: NewExpectation): Promise<Expectation> {
+    const [created] = await this.insertExpectations([n])
+    return created!
   }
 
   async cancelExpectation(tenantId: string, id: string, reason: string): Promise<Expectation> {

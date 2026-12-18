@@ -646,6 +646,80 @@ if (pool === undefined) {
         expect([...SCHEMA_LISTS.eventTypes]).toEqual([...EVENT_TYPES])
       })
 
+      it('writes batches of 1, 10 and 200 movements and expectations with a flat number of statements and no pg deprecation warnings', async () => {
+        const store = await freshStore()
+        const warnings: string[] = []
+        const onWarning = (w: Error) => warnings.push(w.message)
+        process.on('warning', onWarning)
+        try {
+          const account = `G${'A'.repeat(55)}`
+          const countsFor = async (size: number, kind: 'movements' | 'expectations') => {
+            const client = await pool.connect()
+            let statements = 0
+            const origQuery = client.query.bind(client)
+            client.query = ((...args: unknown[]) => {
+              statements++
+              return (origQuery as (...a: unknown[]) => unknown)(...args)
+            }) as typeof client.query
+            const wrappedPool = {
+              connect: async () => client,
+              query: pool.query.bind(pool),
+              end: async () => undefined,
+            } as unknown as pg.Pool
+            const metered = new PostgresStore({ pool: wrappedPool, schema: schemas[schemas.length - 1]! })
+            // Warm up versionChecked
+            await metered.transaction(async () => undefined)
+            statements = 0
+            if (kind === 'movements') {
+              await metered.transaction((tx) =>
+                tx.insertMovements(
+                  Array.from({ length: size }, (_, i) => ({
+                    tenantId: 't',
+                    network: 'testnet',
+                    source: 'horizon',
+                    externalId: `flat-${size}-${i}`,
+                    account,
+                    direction: 'credit' as const,
+                    kind: 'transfer' as const,
+                    amount: Money.parse('10', NATIVE),
+                    ledger: 100 + i,
+                    occurredAt: new Date('2026-10-01T00:00:00Z'),
+                  })),
+                ),
+              )
+            } else {
+              await metered.transaction((tx) =>
+                tx.insertExpectations(
+                  Array.from({ length: size }, (_, i) => ({
+                    tenantId: 't',
+                    reference: `FLAT-${size}-${i}`,
+                    account,
+                    amount: Money.parse('10', NATIVE),
+                  })),
+                ),
+              )
+            }
+            return statements
+          }
+
+          const m1 = await countsFor(1, 'movements')
+          const m10 = await countsFor(10, 'movements')
+          const m200 = await countsFor(200, 'movements')
+          expect(m1).toBe(m10)
+          expect(m10).toBe(m200)
+
+          const e1 = await countsFor(1, 'expectations')
+          const e10 = await countsFor(10, 'expectations')
+          const e200 = await countsFor(200, 'expectations')
+          expect(e1).toBe(e10)
+          expect(e10).toBe(e200)
+
+          expect(warnings.filter((m) => /pg@9\.0|Promise\.all|Calling client\.query/.test(m))).toEqual([])
+        } finally {
+          process.off('warning', onWarning)
+        }
+      })
+
       it('backfills the text-memo index when upgrading a database with existing rows', async () => {
         const store = await freshStore()
         const s = `"${schemas[schemas.length - 1]!}"`

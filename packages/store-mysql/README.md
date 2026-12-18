@@ -33,6 +33,10 @@ await store.migrate() // creates the database and applies pending migrations; sa
   `nostro migrate --check`) compares tables, columns, indexes, constraints and triggers against a
   fresh migration without modifying anything.
 
+- **Batched writes:** `insertMovements()`, `insertExpectations()`, and `emitAll()` run with a fixed
+  number of statements per batch, splitting at 1,000 rows or 2 MiB per statement (well below
+  `max_allowed_packet`). Entity assignments and existence checks are resolved in single bulk queries.
+
 Pass `pool` instead of `connectionString` to share a pool you manage; the store will not end it.
 
 **Status:** 0.1.0, early: API may change before 1.0.

@@ -33,6 +33,10 @@ await store.migrate() // creates the schema and applies pending migrations; safe
   `nostro migrate --check`) compares tables, columns, indexes, constraints and triggers against a
   fresh migration in a rolled-back transaction without modifying anything.
 
+- **Batched writes:** `insertMovements()`, `insertExpectations()`, and `emitAll()` run with a fixed
+  number of statements per batch (up to 1,000 rows per statement). Entity assignments and existence
+  checks are resolved in single bulk queries, and queries on a connection always run sequentially.
+
 Pass `pool` instead of `connectionString` to share a pool you manage; the store will not end it.
 
 ## Row-level security (opt-in)
