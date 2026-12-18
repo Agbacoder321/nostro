@@ -68,6 +68,7 @@ import type {
   ExportBatch,
   NewExportBatch,
   AllocationQuery,
+  SumAllocationsQuery,
   ExceptionQuery,
   ExpectationQuery,
 
@@ -114,6 +115,8 @@ import type {
 import { DELIVERY_ATTEMPT_LIMIT, DELIVERY_ATTEMPT_TTL_MS } from './delivery.js'
 import { exceptionChanged, expectationAmended, expectationChanged, expectationCreated, journalPosted, movementDecided, movementRecorded } from './events.js'
 import { expectationReferenceKeys } from '../matching/reference.js'
+import type { DumpRecord, LoadableStore } from './dump.js'
+import { verifyLoadedMovements } from './dump.js'
 
 export interface MemoryStoreOptions {
   /** Id generator. Defaults to `crypto.randomUUID()`; inject one for deterministic tests. */
@@ -395,6 +398,18 @@ abstract class MemoryReader implements StoreReader {
       out.push(a)
     }
     return out
+  }
+
+  async sumAllocations(q: SumAllocationsQuery): Promise<Map<string, bigint>> {
+    this.check()
+    const totals = new Map<string, bigint>()
+    if (q.expectationIds.length === 0) return totals
+    const ids = new Set(q.expectationIds)
+    for (const a of this.snapshot().allocations.values()) {
+      if (a.tenantId !== q.tenantId || !ids.has(a.expectationId)) continue
+      totals.set(a.expectationId, (totals.get(a.expectationId) ?? 0n) + a.amount.raw)
+    }
+    return totals
   }
 
   async getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null> {
@@ -1078,7 +1093,37 @@ class MemoryTx extends MemoryReader implements StoreTx {
     return next
   }
 
+  async insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]> {
+    this.check()
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        assertValidNewExpectation(batch[i]!)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (err instanceof ValidationError) throw new ValidationError(`expectation at index ${i}: ${msg}`)
+        throw new Error(`expectation at index ${i}: ${msg}`)
+      }
+    }
+    const out: Expectation[] = []
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        out.push(await this.insertExpectationSingle(batch[i]!))
+      } catch (err) {
+        if (err instanceof ConstraintError) {
+          throw new ConstraintError(err.constraint, `expectation at index ${i}: ${err.message}`)
+        }
+        throw err
+      }
+    }
+    return out
+  }
+
   async insertExpectation(n: NewExpectation): Promise<Expectation> {
+    const [created] = await this.insertExpectations([n])
+    return created!
+  }
+
+  private async insertExpectationSingle(n: NewExpectation): Promise<Expectation> {
     this.check()
     assertValidNewExpectation(n)
     const refKey = key(n.tenantId, n.reference)
@@ -1377,7 +1422,7 @@ class MemoryTx extends MemoryReader implements StoreTx {
   }
 }
 
-export class MemoryStore extends MemoryReader implements Store {
+export class MemoryStore extends MemoryReader implements LoadableStore {
   private committed: State = emptyState()
   private tail: Promise<unknown> = Promise.resolve()
   private readonly ids: () => string
@@ -1445,6 +1490,194 @@ export class MemoryStore extends MemoryReader implements Store {
     // The next transaction waits for this one whether it commits or not.
     this.tail = run.catch(() => undefined)
     return run
+  }
+
+  async loadRecords(
+    tenantId: string,
+    records: AsyncIterable<DumpRecord> | Iterable<DumpRecord>,
+  ): Promise<Record<string, number>> {
+    return this.transaction(async (tx) => {
+      const mtx = tx as MemoryTx
+      const draft = mtx.draft
+      const hasTenant =
+        [...draft.movements.values()].some((r) => r.tenantId === tenantId) ||
+        [...draft.expectations.values()].some((r) => r.tenantId === tenantId) ||
+        [...draft.exceptions.values()].some((r) => r.tenantId === tenantId) ||
+        [...draft.events.values()].some((r) => r.tenantId === tenantId) ||
+        [...draft.journal.values()].some((r) => r.tenantId === tenantId) ||
+        [...draft.entities.values()].some((r) => r.tenantId === tenantId) ||
+        [...draft.watchedAccounts.values()].some((r) => r.tenantId === tenantId)
+      if (hasTenant) {
+        throw new Error(`Tenant ${tenantId} already exists and has records; load refuses non-empty tenants.`)
+      }
+
+      const counts: Record<string, number> = {}
+      const eventSeqMap = new Map<number, number>()
+      const journalSeqMap = new Map<number, number>()
+      const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
+      const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
+      const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
+      let deferredPruneThrough: number | null = null
+
+      for await (const rec of records) {
+        counts[rec.kind] = (counts[rec.kind] ?? 0) + 1
+        switch (rec.kind) {
+          case 'entity':
+            draft.entities.set(entityKey(tenantId, rec.data.id), Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'account_entity':
+            draft.accountEntities.set(
+              accountEntityKey(tenantId, rec.data.network, rec.data.account),
+              Object.freeze({ ...rec.data, tenantId }),
+            )
+            break
+          case 'account_opening':
+            draft.accountOpenings.set(
+              accountOpeningKey(tenantId, rec.data.network, rec.data.account),
+              Object.freeze({ ...rec.data, tenantId }),
+            )
+            break
+          case 'watched_account':
+            draft.watchedAccounts.set(
+              watchedKey(tenantId, rec.data.account),
+              Object.freeze({ ...rec.data, tenantId }),
+            )
+            break
+          case 'sync_state':
+            draft.syncState.set(
+              syncKey(tenantId, rec.data.network, rec.data.source, rec.data.account),
+              Object.freeze({ ...rec.data, tenantId }),
+            )
+            break
+          case 'schedule':
+            draft.schedules.set(rec.data.id, Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'expectation': {
+            const newSeq = ++draft.seq
+            const exp = Object.freeze({ ...rec.data, tenantId, seq: newSeq })
+            draft.expectations.set(exp.id, exp)
+            draft.expectationRefs.set(key(tenantId, exp.reference), exp.id)
+            addReferenceKeys(draft, exp)
+            break
+          }
+          case 'movement': {
+            const newSeq = ++draft.seq
+            const mov = Object.freeze({ ...rec.data, tenantId, seq: newSeq })
+            draft.movements.set(mov.id, mov)
+            draft.movementKeys.set(movementKey(tenantId, mov.network, mov.source, mov.externalId), mov.id)
+            break
+          }
+          case 'allocation': {
+            const newSeq = ++draft.seq
+            const alloc = Object.freeze({ ...rec.data, tenantId, seq: newSeq })
+            draft.allocations.set(alloc.id, alloc)
+            draft.allocationsByPair.set(pairKey(alloc.movementId, alloc.expectationId), alloc.id)
+            break
+          }
+          case 'exception': {
+            const newSeq = ++draft.seq
+            const ex = Object.freeze({ ...rec.data, tenantId, seq: newSeq })
+            draft.exceptions.set(ex.id, ex)
+            break
+          }
+          case 'decision': {
+            const newSeq = ++draft.seq
+            draft.decisions.set(decisionKey(tenantId, rec.data.movementId), Object.freeze({ ...rec.data, tenantId, seq: newSeq }))
+            break
+          }
+          case 'internal_transfer_link':
+            draft.internalTransferLinks.set(rec.data.id, Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'refund_link':
+            draft.refundLinks.set(rec.data.id, Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'movement_valuation':
+            draft.valuations.set(valuationKey(tenantId, rec.data.movementId), Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'journal_period':
+            draft.journalPeriods.set(tenantId, Object.freeze({ ...rec.data, tenantId }))
+            break
+          case 'journal_entry': {
+            const newSeq = ++draft.seq
+            journalSeqMap.set(rec.data.seq, newSeq)
+            const entry = Object.freeze({ ...rec.data, tenantId, seq: newSeq })
+            draft.journal.set(entry.id, entry)
+            if (entry.movementId !== null) {
+              draft.journalByMovement.set(entry.movementId, [...(draft.journalByMovement.get(entry.movementId) ?? []), entry.id])
+            }
+            break
+          }
+          case 'export_batch':
+            deferredBatches.push(rec.data)
+            break
+          case 'accrual_mode':
+            draft.accrualModes.set(tenantId, rec.data.enabled)
+            break
+          case 'event': {
+            const newSeq = ++draft.seq
+            eventSeqMap.set(rec.data.seq, newSeq)
+            draft.events.set(rec.data.id, Object.freeze({ ...rec.data, tenantId, seq: newSeq }))
+            break
+          }
+          case 'event_prune_state':
+            deferredPruneThrough = rec.data.prunedThrough
+            break
+          case 'cursor':
+            deferredCursors.push(rec.data)
+            break
+          case 'delivery_attempt':
+            deferredAttempts.push(rec.data)
+            break
+          case 'rewind':
+            deferredRewinds.push(rec.data)
+            break
+        }
+      }
+
+      const mapEventSeq = (oldSeq: number): number => {
+        if (oldSeq === 0) return 0
+        const mapped = eventSeqMap.get(oldSeq)
+        if (mapped !== undefined) return mapped
+        // If the event at oldSeq was pruned, map to latest event seq <= oldSeq (or 0)
+        let best = 0
+        for (const [o, n] of eventSeqMap) {
+          if (o <= oldSeq) best = n
+        }
+        return best
+      }
+
+      if (deferredPruneThrough !== null) {
+        draft.eventPrunedThrough.set(tenantId, mapEventSeq(deferredPruneThrough))
+      }
+      for (const c of deferredCursors) {
+        const val = c.network === 'event' && c.source === 'webhook'
+          ? String(mapEventSeq(Number(c.value)))
+          : c.value
+        draft.cursors.set(key(tenantId, c.network, c.source, c.account), val)
+      }
+      for (const a of deferredAttempts) {
+        const newSeq = ++draft.seq
+        draft.deliveryAttempts.set(a.id, Object.freeze({ ...a, tenantId, seq: newSeq, eventSeq: mapEventSeq(a.eventSeq) }))
+      }
+      for (const r of deferredRewinds) {
+        draft.rewinds.set(r.id, Object.freeze({ ...r, tenantId, fromSeq: mapEventSeq(r.fromSeq), toSeq: mapEventSeq(r.toSeq) }))
+      }
+      for (const b of deferredBatches) {
+        const k = key(tenantId, b.destination)
+        const list = this.exportBatches.get(k) ?? []
+        const mapped = {
+          ...b,
+          firstSeq: journalSeqMap.get(b.firstSeq) ?? b.firstSeq,
+          lastSeq: journalSeqMap.get(b.lastSeq) ?? b.lastSeq,
+          totals: { ...b.totals },
+        }
+        this.exportBatches.set(k, [...list, mapped])
+      }
+
+      await verifyLoadedMovements(tx, tenantId)
+      return counts
+    })
   }
 
   async close(): Promise<void> {}

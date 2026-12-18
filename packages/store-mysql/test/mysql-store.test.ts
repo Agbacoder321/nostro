@@ -3,10 +3,22 @@ import mysql from 'mysql2/promise'
 import type { RowDataPacket } from 'mysql2'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { StoreTx } from '@nostro-labs/nostro'
-import { Money, NATIVE } from '@nostro-labs/nostro'
+import {
+  DISPOSITIONS,
+  EVENT_TYPES,
+  EXCEPTION_CODES,
+  EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS,
+  LINE_ROLES,
+  MOVEMENT_KINDS,
+  Money,
+  NATIVE,
+  SchemaChecksumError,
+  SchemaVersionError,
+} from '@nostro-labs/nostro'
 import { describeStoreConformance, describeStoreProperties } from '@nostro-labs/store-conformance'
 import { MysqlStore, STORE_CONTRACT_VERSION } from '../src/index.js'
-import { MIGRATIONS } from '../src/schema.js'
+import { MIGRATIONS, SCHEMA_LISTS } from '../src/schema.js'
 
 const url = process.env.NOSTRO_TEST_MYSQL_DATABASE_URL
 if (url === undefined && process.env.CI !== undefined) {
@@ -158,6 +170,105 @@ if (admin === undefined) {
         tx.insertExpectation({ tenantId: 't', reference: 'R', account: `G${'A'.repeat(55)}`, amount: huge }),
       )
       expect((await store.getExpectation('t', e.id))!.amount.raw).toBe(2n ** 100n + 7n)
+    })
+
+    it('refuses a newer database, an edited migration checksum, and detects dropped triggers', async () => {
+      const store = await freshStore()
+      const database = (store as unknown as { database: string }).database
+      expect((await store.checkSchema()).ok).toBe(true)
+
+      await admin!.query(`INSERT INTO ${quote(database)}.migrations (version, checksum) VALUES (99, 'abc')`)
+      await expect(store.migrate()).rejects.toBeInstanceOf(SchemaVersionError)
+      const freshHandle = new MysqlStore({ connectionString: url!, database })
+      await expect(freshHandle.transaction(async (tx) => tx.listMovements({ tenantId: 't' }))).rejects.toBeInstanceOf(SchemaVersionError)
+      await freshHandle.close()
+      await admin!.query(`DELETE FROM ${quote(database)}.migrations WHERE version = 99`)
+
+      await admin!.query(`UPDATE ${quote(database)}.migrations SET checksum = ? WHERE version = 1`, ['0'.repeat(64)])
+      await expect(store.migrate()).rejects.toThrow(/Migration 1 checksum mismatch/)
+      await expect(store.migrate()).rejects.toBeInstanceOf(SchemaChecksumError)
+
+      await admin!.query(`DROP TRIGGER ${quote(database)}.events_append_only_d`)
+      const damaged = await store.checkSchema()
+      expect(damaged.ok).toBe(false)
+      expect(damaged.differences).toContainEqual(
+        expect.objectContaining({ kind: 'trigger', name: 'events.events_append_only_d', status: 'missing' }),
+      )
+    })
+
+    it('matches core value lists in schema.ts', () => {
+      expect([...SCHEMA_LISTS.movementKinds]).toEqual([...MOVEMENT_KINDS])
+      expect([...SCHEMA_LISTS.dispositions]).toEqual([...DISPOSITIONS])
+      expect([...SCHEMA_LISTS.expectationStatuses]).toEqual([...EXPECTATION_STATUSES])
+      expect([...SCHEMA_LISTS.exceptionCodes]).toEqual([...EXCEPTION_CODES])
+      expect([...SCHEMA_LISTS.lineRoles]).toEqual([...LINE_ROLES])
+      expect([...SCHEMA_LISTS.journalEntryKinds]).toEqual([...JOURNAL_ENTRY_KINDS])
+      expect([...SCHEMA_LISTS.eventTypes]).toEqual([...EVENT_TYPES])
+    })
+
+    it('writes batches of 1, 10 and 200 movements and expectations with a flat number of statements', async () => {
+      const store = await freshStore()
+      const database = (store as unknown as { database: string }).database
+      const account = `G${'A'.repeat(55)}`
+      const countsFor = async (size: number, kind: 'movements' | 'expectations') => {
+        const conn = await admin!.getConnection()
+        let statements = 0
+        const origQuery = conn.query.bind(conn)
+        conn.query = ((...args: unknown[]) => {
+          statements++
+          return (origQuery as (...a: unknown[]) => unknown)(...args)
+        }) as typeof conn.query
+        const wrappedPool = {
+          getConnection: async () => conn,
+          query: admin!.query.bind(admin),
+          end: async () => undefined,
+        } as unknown as mysql.Pool
+        const metered = new MysqlStore({ pool: wrappedPool, database })
+        await metered.transaction(async () => undefined)
+        statements = 0
+        if (kind === 'movements') {
+          await metered.transaction((tx) =>
+            tx.insertMovements(
+              Array.from({ length: size }, (_, i) => ({
+                tenantId: 't',
+                network: 'testnet',
+                source: 'horizon',
+                externalId: `flat-${size}-${i}`,
+                account,
+                direction: 'credit' as const,
+                kind: 'transfer' as const,
+                amount: Money.parse('10', NATIVE),
+                ledger: 100 + i,
+                occurredAt: new Date('2026-10-01T00:00:00Z'),
+              })),
+            ),
+          )
+        } else {
+          await metered.transaction((tx) =>
+            tx.insertExpectations(
+              Array.from({ length: size }, (_, i) => ({
+                tenantId: 't',
+                reference: `FLAT-${size}-${i}`,
+                account,
+                amount: Money.parse('10', NATIVE),
+              })),
+            ),
+          )
+        }
+        return statements
+      }
+
+      const m1 = await countsFor(1, 'movements')
+      const m10 = await countsFor(10, 'movements')
+      const m200 = await countsFor(200, 'movements')
+      expect(m1).toBe(m10)
+      expect(m10).toBe(m200)
+
+      const e1 = await countsFor(1, 'expectations')
+      const e10 = await countsFor(10, 'expectations')
+      const e200 = await countsFor(200, 'expectations')
+      expect(e1).toBe(e10)
+      expect(e10).toBe(e200)
     })
 
     it('rejects a database name that is not a plain identifier', () => {

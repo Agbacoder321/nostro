@@ -9,11 +9,24 @@ import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { StoreTx } from '@nostro-labs/nostro'
-import { Money, NATIVE, doctor } from '@nostro-labs/nostro'
+import {
+  DISPOSITIONS,
+  EVENT_TYPES,
+  EXCEPTION_CODES,
+  EXPECTATION_STATUSES,
+  JOURNAL_ENTRY_KINDS,
+  LINE_ROLES,
+  MOVEMENT_KINDS,
+  Money,
+  NATIVE,
+  SchemaChecksumError,
+  SchemaVersionError,
+  doctor,
+} from '@nostro-labs/nostro'
 import { describeStoreConformance, describeStoreProperties } from '@nostro-labs/store-conformance'
 import { PostgresStore, STORE_CONTRACT_VERSION } from '../src/index.js'
 import type { PostgresRlsOptions } from '../src/index.js'
-import { MIGRATIONS, quoteSchema } from '../src/schema.js'
+import { MIGRATIONS, SCHEMA_LISTS, TENANT_TABLES, quoteSchema } from '../src/schema.js'
 
 const url = process.env.NOSTRO_TEST_DATABASE_URL
 if (url === undefined && process.env.CI !== undefined) {
@@ -595,6 +608,214 @@ if (pool === undefined) {
         expect((await store.getMovement('t', movement.id))!.amount.toString()).toBe('10.0000000')
         expect(await store.listJournalEntries({ tenantId: 't' })).toEqual([])
         expect(await store.listEvents({ tenantId: 't' })).toEqual([])
+      })
+
+      it('refuses a newer database, an edited migration checksum, and detects dropped triggers', async () => {
+        const store = await freshStore()
+        const s = `"${schemas[schemas.length - 1]!}"`
+        expect((await store.checkSchema()).ok).toBe(true)
+
+        // Newer version
+        await pool.query(`INSERT INTO ${s}.migrations (version, checksum) VALUES (99, 'abc')`)
+        await expect(store.migrate()).rejects.toBeInstanceOf(SchemaVersionError)
+        const freshHandle = new PostgresStore({ pool, schema: schemas[schemas.length - 1]! })
+        await expect(freshHandle.transaction(async (tx) => tx.listMovements({ tenantId: 't' }))).rejects.toBeInstanceOf(SchemaVersionError)
+        await pool.query(`DELETE FROM ${s}.migrations WHERE version = 99`)
+
+        // Edited checksum
+        await pool.query(`UPDATE ${s}.migrations SET checksum = $1 WHERE version = 1`, ['0'.repeat(64)])
+        await expect(store.migrate()).rejects.toThrow(/Migration 1 checksum mismatch/)
+        await expect(store.migrate()).rejects.toBeInstanceOf(SchemaChecksumError)
+
+        // Damaged trigger
+        await pool.query(`DROP TRIGGER events_append_only ON ${s}.events`)
+        const damaged = await store.checkSchema()
+        expect(damaged.ok).toBe(false)
+        expect(damaged.differences).toContainEqual(
+          expect.objectContaining({ kind: 'trigger', name: 'events.events_append_only', status: 'missing' }),
+        )
+      })
+
+      it('matches core value lists in schema.ts', () => {
+        expect([...SCHEMA_LISTS.movementKinds]).toEqual([...MOVEMENT_KINDS])
+        expect([...SCHEMA_LISTS.dispositions]).toEqual([...DISPOSITIONS])
+        expect([...SCHEMA_LISTS.expectationStatuses]).toEqual([...EXPECTATION_STATUSES])
+        expect([...SCHEMA_LISTS.exceptionCodes]).toEqual([...EXCEPTION_CODES])
+        expect([...SCHEMA_LISTS.lineRoles]).toEqual([...LINE_ROLES])
+        expect([...SCHEMA_LISTS.journalEntryKinds]).toEqual([...JOURNAL_ENTRY_KINDS])
+        expect([...SCHEMA_LISTS.eventTypes]).toEqual([...EVENT_TYPES])
+      })
+
+      it('writes batches of 1, 10 and 200 movements and expectations with a flat number of statements and no pg deprecation warnings', async () => {
+        const store = await freshStore()
+        const warnings: string[] = []
+        const onWarning = (w: Error) => warnings.push(w.message)
+        process.on('warning', onWarning)
+        try {
+          const account = `G${'A'.repeat(55)}`
+          const countsFor = async (size: number, kind: 'movements' | 'expectations') => {
+            const client = await pool.connect()
+            let statements = 0
+            const origQuery = client.query.bind(client)
+            client.query = ((...args: unknown[]) => {
+              statements++
+              return (origQuery as (...a: unknown[]) => unknown)(...args)
+            }) as typeof client.query
+            const wrappedPool = {
+              connect: async () => client,
+              query: pool.query.bind(pool),
+              end: async () => undefined,
+            } as unknown as pg.Pool
+            const metered = new PostgresStore({ pool: wrappedPool, schema: schemas[schemas.length - 1]! })
+            // Warm up versionChecked
+            await metered.transaction(async () => undefined)
+            statements = 0
+            if (kind === 'movements') {
+              await metered.transaction((tx) =>
+                tx.insertMovements(
+                  Array.from({ length: size }, (_, i) => ({
+                    tenantId: 't',
+                    network: 'testnet',
+                    source: 'horizon',
+                    externalId: `flat-${size}-${i}`,
+                    account,
+                    direction: 'credit' as const,
+                    kind: 'transfer' as const,
+                    amount: Money.parse('10', NATIVE),
+                    ledger: 100 + i,
+                    occurredAt: new Date('2026-10-01T00:00:00Z'),
+                  })),
+                ),
+              )
+            } else {
+              await metered.transaction((tx) =>
+                tx.insertExpectations(
+                  Array.from({ length: size }, (_, i) => ({
+                    tenantId: 't',
+                    reference: `FLAT-${size}-${i}`,
+                    account,
+                    amount: Money.parse('10', NATIVE),
+                  })),
+                ),
+              )
+            }
+            return statements
+          }
+
+          const m1 = await countsFor(1, 'movements')
+          const m10 = await countsFor(10, 'movements')
+          const m200 = await countsFor(200, 'movements')
+          expect(m1).toBe(m10)
+          expect(m10).toBe(m200)
+
+          const e1 = await countsFor(1, 'expectations')
+          const e10 = await countsFor(10, 'expectations')
+          const e200 = await countsFor(200, 'expectations')
+          expect(e1).toBe(e10)
+          expect(e10).toBe(e200)
+
+          expect(warnings.filter((m) => /pg@9\.0|Promise\.all|Calling client\.query/.test(m))).toEqual([])
+        } finally {
+          process.off('warning', onWarning)
+        }
+      })
+
+      it('keeps statements per movement during reconcile() flat regardless of open expectation count', async () => {
+        const { reconcile } = await import('@nostro-labs/nostro')
+        const measure = async (openCount: number) => {
+          const store = await freshStore()
+          const schema = schemas[schemas.length - 1]!
+          const account = `G${'A'.repeat(55)}`
+          await store.transaction((tx) =>
+            tx.insertExpectations(
+              Array.from({ length: openCount }, (_, i) => ({
+                tenantId: 't',
+                reference: `INV-${i + 1}`,
+                account,
+                amount: Money.parse('10', NATIVE),
+              })),
+            ),
+          )
+          await store.transaction((tx) =>
+            tx.insertMovements(
+              Array.from({ length: 10 }, (_, i) => ({
+                tenantId: 't',
+                network: 'testnet',
+                source: 'horizon',
+                externalId: `rec-${i + 1}`,
+                account,
+                direction: 'credit' as const,
+                kind: 'transfer' as const,
+                amount: Money.parse('10', NATIVE),
+                ledger: 100 + i,
+                occurredAt: new Date('2026-10-01T00:00:00Z'),
+              })),
+            ),
+          )
+          let statements = 0
+          const meteredPool = {
+            connect: async () => {
+              const client = await pool.connect()
+              const origQuery = client.query.bind(client)
+              client.query = ((...args: unknown[]) => {
+                statements++
+                return (origQuery as (...a: unknown[]) => unknown)(...args)
+              }) as typeof client.query
+              return client
+            },
+            query: pool.query.bind(pool),
+            end: async () => undefined,
+          } as unknown as pg.Pool
+          const metered = new PostgresStore({ pool: meteredPool, schema })
+          await metered.transaction(async () => undefined)
+          statements = 0
+          await reconcile({ store: metered, tenantId: 't', limit: 10 })
+          return statements
+        }
+
+        const small = await measure(5)
+        const large = await measure(500)
+        // Statement count for 10 movements must not grow with 100x more open expectations
+        expect(large).toBe(small)
+      })
+
+      it('covers every tenant table in dumpTenant / DUMP_RECORD_TYPES', async () => {
+        const { DUMP_RECORD_TYPES } = await import('@nostro-labs/nostro')
+        const tableToRecord: Record<string, string> = {
+          movements: 'movement',
+          expectations: 'expectation',
+          allocations: 'allocation',
+          exceptions: 'exception',
+          cursors: 'cursor',
+          journal_entries: 'journal_entry',
+          journal_lines: 'journal_entry',
+          events: 'event',
+          journal_period_actions: 'journal_period',
+          expectation_reference_index: 'expectation',
+          exports: 'export_batch',
+          export_batches: 'export_batch',
+          accrual_modes: 'accrual_mode',
+          event_prune_state: 'event_prune_state',
+          movement_valuations: 'movement_valuation',
+          refund_links: 'refund_link',
+          webhook_delivery_attempts: 'delivery_attempt',
+          webhook_rewinds: 'rewind',
+          account_openings: 'account_opening',
+          entities: 'entity',
+          account_entities: 'account_entity',
+          internal_transfer_links: 'internal_transfer_link',
+          api_keys: 'omitted',
+          watched_accounts: 'watched_account',
+          sync_state: 'sync_state',
+          decisions: 'decision',
+        }
+        const covered = new Set<string>(DUMP_RECORD_TYPES)
+        covered.add('omitted')
+        for (const table of TENANT_TABLES) {
+          const mapped = tableToRecord[table]
+          expect(mapped, `TENANT_TABLES.${table} has no dump mapping`).toBeDefined()
+          expect(covered.has(mapped!), `DUMP_RECORD_TYPES is missing ${mapped} for ${table}`).toBe(true)
+        }
       })
 
       it('backfills the text-memo index when upgrading a database with existing rows', async () => {
