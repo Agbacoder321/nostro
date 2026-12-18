@@ -134,7 +134,9 @@ import {
   SchemaTableManifest,
   SchemaVersionError,
   compareSchemaManifest,
+  verifyLoadedMovements,
 } from '@nostro-labs/nostro'
+import type { DumpRecord, LoadableStore } from '@nostro-labs/nostro'
 import type {
   AccountEntityRow,
   AccountOpeningRow,
@@ -1995,7 +1997,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 }
 
-export class PostgresStore extends PgReader implements MigratableStore {
+export class PostgresStore extends PgReader implements MigratableStore, LoadableStore {
 
 
 
@@ -2327,6 +2329,213 @@ export class PostgresStore extends PgReader implements MigratableStore {
       getCursor: (key: Omit<CursorKey, 'tenantId'>) => store.getCursor({ ...key, tenantId }),
       findApiKeyByDigest: (digest: string) => read(() => store.findApiKeyByDigest(digest)),
       listApiKeys: () => read(() => store.listApiKeys(tenantId)),
+    })
+  }
+
+  async loadRecords(
+    tenantId: string,
+    records: AsyncIterable<DumpRecord> | Iterable<DumpRecord>,
+  ): Promise<Record<string, number>> {
+    return this.transaction(tenantId, async (tx) => {
+      const raw = (this.rls === undefined ? tx : undefined) as PgTx | undefined
+      const exec = async <R extends QueryResultRow = QueryResultRow>(sql: string, params?: readonly unknown[]): Promise<R[]> => {
+        if (raw !== undefined) return (raw as unknown as { run: <T extends QueryResultRow>(s: string, p?: readonly unknown[]) => Promise<T[]> }).run<R>(sql, params)
+        // Under RLS proxy, invoke via the underlying tx.run
+        return (tx as unknown as { run: <T extends QueryResultRow>(s: string, p?: readonly unknown[]) => Promise<T[]> }).run<R>(sql, params)
+      }
+
+      for (const tbl of ['movements', 'expectations', 'exceptions', 'events', 'journal_entries', 'entities', 'watched_accounts', 'cursors']) {
+        const hit = await exec(`SELECT 1 FROM ${this.s}.${tbl} WHERE tenant_id = $1 LIMIT 1`, [tenantId])
+        if (hit.length > 0) {
+          throw new Error(`Tenant ${tenantId} already exists and has records; load refuses non-empty tenants.`)
+        }
+      }
+
+      const counts: Record<string, number> = {}
+      const eventSeqMap = new Map<number, number>()
+      const journalSeqMap = new Map<number, number>()
+      const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
+      const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
+      const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
+      let deferredPruneThrough: number | null = null
+
+      for await (const rec of records) {
+        counts[rec.kind] = (counts[rec.kind] ?? 0) + 1
+        switch (rec.kind) {
+          case 'entity':
+            await exec(`INSERT INTO ${this.s}.entities (id, tenant_id, name, created_at) VALUES ($1, $2, $3, $4)`, [
+              rec.data.id, tenantId, rec.data.name, rec.data.createdAt,
+            ])
+            break
+          case 'account_entity':
+            await exec(`INSERT INTO ${this.s}.account_entities (tenant_id, network, account, entity_id, created_at) VALUES ($1, $2, $3, $4, $5)`, [
+              tenantId, rec.data.network, rec.data.account, rec.data.entityId, rec.data.createdAt,
+            ])
+            break
+          case 'account_opening':
+            await exec(`INSERT INTO ${this.s}.account_openings (id, tenant_id, network, account, asset, decimals, amount, effective_at, note, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+              rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.effectiveAt, rec.data.note, rec.data.createdAt,
+            ])
+            break
+          case 'watched_account':
+            await exec(`INSERT INTO ${this.s}.watched_accounts (tenant_id, account, source, added_at) VALUES ($1, $2, $3, $4)`, [
+              tenantId, rec.data.account, rec.data.source, rec.data.addedAt,
+            ])
+            break
+          case 'sync_state':
+            await exec(`INSERT INTO ${this.s}.sync_state (tenant_id, network, source, account, cursor, last_attempt_at, last_success_at, caught_up, last_error, last_error_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+              tenantId, rec.data.network, rec.data.source, rec.data.account, rec.data.cursor, rec.data.lastAttemptAt, rec.data.lastSuccessAt, rec.data.caughtUp, rec.data.lastError, rec.data.lastErrorAt,
+            ])
+            break
+          case 'schedule': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            await exec(`INSERT INTO ${this.s}.schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, [
+              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt, rec.data.endAt, rec.data.endedAt, rec.data.createdAt, rec.data.updatedAt,
+            ])
+            break
+          }
+          case 'expectation': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            await exec(`INSERT INTO ${this.s}.expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`, [
+              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, [...rec.data.payers], rec.data.dueAt, rec.data.expiresAt, rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt, rec.data.updatedAt,
+            ])
+            for (const normalized of expectationReferenceKeys(rec.data.reference, rec.data.memo)) {
+              await exec(`INSERT INTO ${this.s}.expectation_reference_index (tenant_id, normalized, expectation_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [
+                tenantId, normalized, rec.data.id,
+              ])
+            }
+            break
+          }
+          case 'movement': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            await exec(`INSERT INTO ${this.s}.movements (id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind, asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text, ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)`, [
+              rec.data.id, tenantId, rec.data.network, rec.data.source, rec.data.externalId, rec.data.revision, rec.data.account, rec.data.entityId, rec.data.direction, rec.data.kind, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.counterparty, rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, rec.data.ledger, rec.data.txHash, rec.data.operationId, rec.data.occurredAt, rec.data.enrichment, rec.data.disposition, rec.data.ignoredReason, rec.data.createdAt,
+            ])
+            break
+          }
+          case 'allocation':
+            await exec(`INSERT INTO ${this.s}.allocations (id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, decision, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, [
+              rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.strategy, rec.data.score, rec.data.decision == null ? null : JSON.stringify(rec.data.decision), rec.data.createdAt,
+            ])
+            break
+          case 'exception':
+            await exec(`INSERT INTO ${this.s}.exceptions (id, tenant_id, code, status, movement_id, expectation_id, account, asset, decimals, amount, detail, evidence, opened_at, resolved_at, resolution_note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`, [
+              rec.data.id, tenantId, rec.data.code, rec.data.status, rec.data.movementId, rec.data.expectationId, rec.data.account, rec.data.amount?.asset ?? null, rec.data.amount?.decimals ?? null, rec.data.amount?.raw.toString() ?? null, rec.data.detail, JSON.stringify(rec.data.evidence), rec.data.openedAt, rec.data.resolvedAt, rec.data.resolutionNote,
+            ])
+            break
+          case 'decision':
+            await exec(`INSERT INTO ${this.s}.decisions (tenant_id, movement_id, decided_at, snapshot) VALUES ($1, $2, $3, $4)`, [
+              tenantId, rec.data.movementId, rec.data.decidedAt, JSON.stringify(rec.data.snapshot),
+            ])
+            break
+          case 'internal_transfer_link':
+            await exec(`INSERT INTO ${this.s}.internal_transfer_links (id, tenant_id, network, tx_hash, credit_movement_id, debit_movement_id, same_entity, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [
+              rec.data.id, tenantId, rec.data.network, rec.data.txHash, rec.data.movementIds[0], rec.data.movementIds[1], rec.data.sameEntity, rec.data.createdAt,
+            ])
+            break
+          case 'refund_link':
+            await exec(`INSERT INTO ${this.s}.refund_links (id, tenant_id, credit_movement_id, refund_movement_id, asset, decimals, amount, residual_amount, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [
+              rec.data.id, tenantId, rec.data.creditMovementId, rec.data.refundMovementId, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.residualAmount.raw.toString(), rec.data.createdAt,
+            ])
+            break
+          case 'movement_valuation':
+            await exec(`INSERT INTO ${this.s}.movement_valuations (id, tenant_id, movement_id, base_asset, base_decimals, base_amount, rate, rate_source, valued_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+              rec.data.id, tenantId, rec.data.movementId, rec.data.baseAsset, rec.data.baseAmount.decimals, rec.data.baseAmount.raw.toString(), rec.data.rate, rec.data.rateSource, rec.data.valuedAt, rec.data.createdAt,
+            ])
+            break
+          case 'journal_period':
+            await exec(`INSERT INTO ${this.s}.journal_period_actions (tenant_id, action, closed_through, note, reason, created_at) VALUES ($1, 'close', $2, $3, NULL, $4)`, [
+              tenantId, rec.data.closedThrough, rec.data.note, rec.data.closedAt,
+            ])
+            break
+          case 'journal_entry': {
+            const [row] = await exec<{ seq: number }>(
+              `INSERT INTO ${this.s}.journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING seq::int AS seq`,
+              [rec.data.id, tenantId, rec.data.movementId, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt, rec.data.postedAt, rec.data.description],
+            )
+            journalSeqMap.set(rec.data.seq, row!.seq)
+            for (let idx = 0; idx < rec.data.lines.length; idx++) {
+              const line = rec.data.lines[idx]!
+              await exec(`INSERT INTO ${this.s}.journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, [
+                rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
+              ])
+            }
+            break
+          }
+          case 'export_batch':
+            deferredBatches.push(rec.data)
+            break
+          case 'accrual_mode':
+            await exec(`INSERT INTO ${this.s}.accrual_modes (tenant_id, enabled, updated_at) VALUES ($1, $2, $3) ON CONFLICT (tenant_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at`, [
+              tenantId, rec.data.enabled, this.now(),
+            ])
+            break
+          case 'event': {
+            const [row] = await exec<{ seq: number }>(
+              `INSERT INTO ${this.s}.events (id, tenant_id, type, subject_id, payload, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING seq::int AS seq`,
+              [rec.data.id, tenantId, rec.data.type, rec.data.subjectId, JSON.stringify(rec.data.payload), rec.data.createdAt],
+            )
+            eventSeqMap.set(rec.data.seq, row!.seq)
+            break
+          }
+          case 'event_prune_state':
+            deferredPruneThrough = rec.data.prunedThrough
+            break
+          case 'cursor':
+            deferredCursors.push(rec.data)
+            break
+          case 'delivery_attempt':
+            deferredAttempts.push(rec.data)
+            break
+          case 'rewind':
+            deferredRewinds.push(rec.data)
+            break
+        }
+      }
+
+      const mapEventSeq = (oldSeq: number): number => {
+        if (oldSeq === 0) return 0
+        const mapped = eventSeqMap.get(oldSeq)
+        if (mapped !== undefined) return mapped
+        let best = 0
+        for (const [o, n] of eventSeqMap) {
+          if (o <= oldSeq) best = n
+        }
+        return best
+      }
+
+      if (deferredPruneThrough !== null) {
+        await exec(`INSERT INTO ${this.s}.event_prune_state (tenant_id, pruned_through) VALUES ($1, $2) ON CONFLICT (tenant_id) DO UPDATE SET pruned_through = EXCLUDED.pruned_through`, [
+          tenantId, mapEventSeq(deferredPruneThrough),
+        ])
+      }
+      for (const c of deferredCursors) {
+        const val = c.network === 'event' && c.source === 'webhook'
+          ? String(mapEventSeq(Number(c.value)))
+          : c.value
+        await exec(`INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, cursor, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, network, source, account) DO UPDATE SET cursor = EXCLUDED.cursor`, [
+          tenantId, c.network, c.source, c.account, val, this.now(),
+        ])
+      }
+      for (const a of deferredAttempts) {
+        await exec(`INSERT INTO ${this.s}.webhook_delivery_attempts (id, tenant_id, consumer, event_id, event_seq, at, http_status, error, duration_ms, outcome) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [
+          a.id, tenantId, a.consumer, a.eventId, mapEventSeq(a.eventSeq), a.at, a.httpStatus, a.error, a.durationMs, a.outcome,
+        ])
+      }
+      for (const r of deferredRewinds) {
+        await exec(`INSERT INTO ${this.s}.webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
+          r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at,
+        ])
+      }
+      for (const b of deferredBatches) {
+        await exec(`INSERT INTO ${this.s}.export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, [
+          tenantId, b.destination, b.number, b.format, journalSeqMap.get(b.firstSeq) ?? b.firstSeq, journalSeqMap.get(b.lastSeq) ?? b.lastSeq, b.entityId, b.lineCount, JSON.stringify(b.totals), b.checksum, b.createdAt,
+        ])
+      }
+
+      await verifyLoadedMovements(tx, tenantId)
+      return counts
     })
   }
 

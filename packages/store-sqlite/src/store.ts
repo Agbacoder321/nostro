@@ -136,7 +136,9 @@ import {
   SchemaTableManifest,
   SchemaVersionError,
   compareSchemaManifest,
+  verifyLoadedMovements,
 } from '@nostro-labs/nostro'
+import type { DumpRecord, LoadableStore } from '@nostro-labs/nostro'
 import { MIGRATIONS, MIGRATION_CHECKSUMS, isAcceptedMigrationChecksum } from './schema.js'
 
 export interface SqliteStoreOptions {
@@ -1720,7 +1722,7 @@ class SqliteTx extends SqliteReader implements StoreTx {
 /** The migration that enforces the journal rules in the database. */
 const JOURNAL_RULES_MIGRATION = 20
 
-export class SqliteStore extends SqliteReader implements MigratableStore {
+export class SqliteStore extends SqliteReader implements MigratableStore, LoadableStore {
   private eventPruneAuthorized = false
 
 
@@ -1981,6 +1983,202 @@ export class SqliteStore extends SqliteReader implements MigratableStore {
       } finally {
         tx.close()
       }
+    })
+  }
+
+  async loadRecords(
+    tenantId: string,
+    records: AsyncIterable<DumpRecord> | Iterable<DumpRecord>,
+  ): Promise<Record<string, number>> {
+    return this.transaction(async (tx) => {
+      const db = this.writer
+      for (const tbl of ['movements', 'expectations', 'exceptions', 'events', 'journal_entries', 'entities', 'watched_accounts', 'cursors']) {
+        const hit = db.prepare(`SELECT 1 FROM ${tbl} WHERE tenant_id = ? LIMIT 1`).get(tenantId)
+        if (hit !== undefined) {
+          throw new Error(`Tenant ${tenantId} already exists and has records; load refuses non-empty tenants.`)
+        }
+      }
+
+      const counts: Record<string, number> = {}
+      const eventSeqMap = new Map<number, number>()
+      const journalSeqMap = new Map<number, number>()
+      const deferredCursors: { network: string; source: string; account: string; value: string }[] = []
+      const deferredAttempts: Extract<DumpRecord, { kind: 'delivery_attempt' }>['data'][] = []
+      const deferredRewinds: Extract<DumpRecord, { kind: 'rewind' }>['data'][] = []
+      const deferredBatches: Extract<DumpRecord, { kind: 'export_batch' }>['data'][] = []
+      let deferredPruneThrough: number | null = null
+
+      for await (const rec of records) {
+        counts[rec.kind] = (counts[rec.kind] ?? 0) + 1
+        switch (rec.kind) {
+          case 'entity':
+            db.prepare('INSERT INTO entities (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.name, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'account_entity':
+            db.prepare('INSERT INTO account_entities (tenant_id, network, account, entity_id, created_at) VALUES (?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.network, rec.data.account, rec.data.entityId, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'account_opening':
+            db.prepare('INSERT INTO account_openings (id, tenant_id, network, account, asset, decimals, amount, effective_at, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.account, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.effectiveAt.getTime(), rec.data.note, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'watched_account':
+            db.prepare('INSERT INTO watched_accounts (tenant_id, account, source, added_at) VALUES (?, ?, ?, ?)').run(
+              tenantId, rec.data.account, rec.data.source, rec.data.addedAt.getTime(),
+            )
+            break
+          case 'sync_state':
+            db.prepare('INSERT INTO sync_state (tenant_id, network, source, account, cursor, last_attempt_at, last_success_at, caught_up, last_error, last_error_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              tenantId, rec.data.network, rec.data.source, rec.data.account, rec.data.cursor, rec.data.lastAttemptAt.getTime(), ms(rec.data.lastSuccessAt), rec.data.caughtUp ? 1 : 0, rec.data.lastError, ms(rec.data.lastErrorAt),
+            )
+            break
+          case 'schedule': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            db.prepare('INSERT INTO schedules (id, tenant_id, reference_pattern, account, direction, asset, decimals, amount, memo_type, memo_value, memo_text, payers, cadence, start_at, end_at, ended_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.referencePattern, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), JSON.stringify(rec.data.cadence), rec.data.startAt.getTime(), ms(rec.data.endAt), ms(rec.data.endedAt), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(),
+            )
+            break
+          }
+          case 'expectation': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            db.prepare('INSERT INTO expectations (id, tenant_id, reference, account, direction, asset, decimals, amount, muxed_id, memo_type, memo_value, memo_text, payers, due_at, expires_at, status, cancel_reason, metadata, fingerprint_suffix, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.reference, rec.data.account, rec.data.direction, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, JSON.stringify(rec.data.payers), ms(rec.data.dueAt), ms(rec.data.expiresAt), rec.data.status, rec.data.cancelReason, JSON.stringify(rec.data.metadata), rec.data.fingerprintSuffix == null ? null : rec.data.fingerprintSuffix.toString(), rec.data.createdAt.getTime(), rec.data.updatedAt.getTime(),
+            )
+            for (const normalized of expectationReferenceKeys(rec.data.reference, rec.data.memo)) {
+              db.prepare('INSERT OR IGNORE INTO expectation_reference_index (tenant_id, normalized, expectation_id) VALUES (?, ?, ?)').run(tenantId, normalized, rec.data.id)
+            }
+            break
+          }
+          case 'movement': {
+            const [mt, mv, mb] = memoColumns(rec.data.memo)
+            db.prepare('INSERT INTO movements (id, tenant_id, network, source, external_id, revision, account, entity_id, direction, kind, asset, decimals, amount, counterparty, muxed_id, memo_type, memo_value, memo_text, ledger, tx_hash, operation_id, occurred_at, enrichment, disposition, ignored_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.source, rec.data.externalId, rec.data.revision, rec.data.account, rec.data.entityId, rec.data.direction, rec.data.kind, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.counterparty, rec.data.muxedId == null ? null : rec.data.muxedId.toString(), mt, mv, mb, rec.data.ledger, rec.data.txHash, rec.data.operationId, rec.data.occurredAt.getTime(), rec.data.enrichment, rec.data.disposition, rec.data.ignoredReason, rec.data.createdAt.getTime(),
+            )
+            break
+          }
+          case 'allocation':
+            db.prepare('INSERT INTO allocations (id, tenant_id, movement_id, expectation_id, asset, decimals, amount, strategy, score, decision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.movementId, rec.data.expectationId, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.strategy, rec.data.score, rec.data.decision == null ? null : JSON.stringify(rec.data.decision), rec.data.createdAt.getTime(),
+            )
+            break
+          case 'exception':
+            db.prepare('INSERT INTO exceptions (id, tenant_id, code, status, movement_id, expectation_id, account, asset, decimals, amount, detail, evidence, opened_at, resolved_at, resolution_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.code, rec.data.status, rec.data.movementId, rec.data.expectationId, rec.data.account, rec.data.amount?.asset ?? null, rec.data.amount?.decimals ?? null, rec.data.amount?.raw.toString() ?? null, rec.data.detail, JSON.stringify(rec.data.evidence), rec.data.openedAt.getTime(), ms(rec.data.resolvedAt), rec.data.resolutionNote,
+            )
+            break
+          case 'decision':
+            db.prepare('INSERT INTO decisions (tenant_id, movement_id, decided_at, snapshot) VALUES (?, ?, ?, ?)').run(
+              tenantId, rec.data.movementId, rec.data.decidedAt.getTime(), JSON.stringify(rec.data.snapshot),
+            )
+            break
+          case 'internal_transfer_link':
+            db.prepare('INSERT INTO internal_transfer_links (id, tenant_id, network, tx_hash, credit_movement_id, debit_movement_id, same_entity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.network, rec.data.txHash, rec.data.movementIds[0], rec.data.movementIds[1], rec.data.sameEntity ? 1 : 0, rec.data.createdAt.getTime(),
+            )
+            break
+          case 'refund_link':
+            db.prepare('INSERT INTO refund_links (id, tenant_id, credit_movement_id, refund_movement_id, asset, decimals, amount, residual_amount, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.creditMovementId, rec.data.refundMovementId, rec.data.amount.asset, rec.data.amount.decimals, rec.data.amount.raw.toString(), rec.data.residualAmount.raw.toString(), rec.data.createdAt.getTime(),
+            )
+            break
+          case 'movement_valuation':
+            db.prepare('INSERT INTO movement_valuations (id, tenant_id, movement_id, base_asset, base_decimals, base_amount, rate, rate_source, valued_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+              rec.data.id, tenantId, rec.data.movementId, rec.data.baseAsset, rec.data.baseAmount.decimals, rec.data.baseAmount.raw.toString(), rec.data.rate, rec.data.rateSource, rec.data.valuedAt.getTime(), rec.data.createdAt.getTime(),
+            )
+            break
+          case 'journal_period':
+            db.prepare('INSERT INTO journal_period_actions (tenant_id, action, closed_through, note, reason, created_at) VALUES (?, ?, ?, ?, NULL, ?)').run(
+              tenantId, 'close', rec.data.closedThrough.getTime(), rec.data.note, rec.data.closedAt.getTime(),
+            )
+            break
+          case 'journal_entry': {
+            rec.data.lines.forEach((line, idx) => {
+              db.prepare('INSERT INTO journal_lines (entry_id, line_no, tenant_id, account, entity_id, role, side, asset, decimals, amount, expectation_id, exception_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+                rec.data.id, idx + 1, tenantId, line.account, line.entityId ?? null, line.role, line.side, line.amount.asset, line.amount.decimals, line.amount.raw.toString(), line.expectationId, line.exceptionId,
+              )
+            })
+            const row = db.prepare('INSERT INTO journal_entries (id, tenant_id, movement_id, posting_no, kind, effective_at, posted_at, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq').get(
+              rec.data.id, tenantId, rec.data.movementId, rec.data.postingNo, rec.data.kind, rec.data.effectiveAt.getTime(), rec.data.postedAt.getTime(), rec.data.description,
+            ) as { seq: number }
+            journalSeqMap.set(rec.data.seq, row.seq)
+            break
+          }
+          case 'export_batch':
+            deferredBatches.push(rec.data)
+            break
+          case 'accrual_mode':
+            db.prepare('INSERT OR REPLACE INTO accrual_modes (tenant_id, enabled, updated_at) VALUES (?, ?, ?)').run(
+              tenantId, rec.data.enabled ? 1 : 0, this.now().getTime(),
+            )
+            break
+          case 'event': {
+            const row = db.prepare('INSERT INTO events (id, tenant_id, type, subject_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING seq').get(
+              rec.data.id, tenantId, rec.data.type, rec.data.subjectId, JSON.stringify(rec.data.payload), rec.data.createdAt.getTime(),
+            ) as { seq: number }
+            eventSeqMap.set(rec.data.seq, row.seq)
+            break
+          }
+          case 'event_prune_state':
+            deferredPruneThrough = rec.data.prunedThrough
+            break
+          case 'cursor':
+            deferredCursors.push(rec.data)
+            break
+          case 'delivery_attempt':
+            deferredAttempts.push(rec.data)
+            break
+          case 'rewind':
+            deferredRewinds.push(rec.data)
+            break
+        }
+      }
+
+      const mapEventSeq = (oldSeq: number): number => {
+        if (oldSeq === 0) return 0
+        const mapped = eventSeqMap.get(oldSeq)
+        if (mapped !== undefined) return mapped
+        let best = 0
+        for (const [o, n] of eventSeqMap) {
+          if (o <= oldSeq) best = n
+        }
+        return best
+      }
+
+      if (deferredPruneThrough !== null) {
+        db.prepare('INSERT OR REPLACE INTO event_prune_state (tenant_id, pruned_through) VALUES (?, ?)').run(
+          tenantId, mapEventSeq(deferredPruneThrough),
+        )
+      }
+      for (const c of deferredCursors) {
+        const val = c.network === 'event' && c.source === 'webhook'
+          ? String(mapEventSeq(Number(c.value)))
+          : c.value
+        db.prepare('INSERT OR REPLACE INTO cursors (tenant_id, network, source, account, cursor, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+          tenantId, c.network, c.source, c.account, val, this.now().getTime(),
+        )
+      }
+      for (const a of deferredAttempts) {
+        db.prepare('INSERT INTO webhook_delivery_attempts (id, tenant_id, consumer, event_id, event_seq, at, http_status, error, duration_ms, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          a.id, tenantId, a.consumer, a.eventId, mapEventSeq(a.eventSeq), a.at.getTime(), a.httpStatus, a.error, a.durationMs, a.outcome,
+        )
+      }
+      for (const r of deferredRewinds) {
+        db.prepare('INSERT INTO webhook_rewinds (id, tenant_id, consumer, from_seq, to_seq, actor, at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          r.id, tenantId, r.consumer, mapEventSeq(r.fromSeq), mapEventSeq(r.toSeq), r.actor, r.at.getTime(),
+        )
+      }
+      for (const b of deferredBatches) {
+        db.prepare('INSERT INTO export_batches (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          tenantId, b.destination, b.number, b.format, journalSeqMap.get(b.firstSeq) ?? b.firstSeq, journalSeqMap.get(b.lastSeq) ?? b.lastSeq, b.entityId, b.lineCount, JSON.stringify(b.totals), b.checksum, b.createdAt.getTime(),
+        )
+      }
+
+      await verifyLoadedMovements(tx, tenantId)
+      return counts
     })
   }
 

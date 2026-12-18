@@ -26,7 +26,7 @@ import {
 import { describeStoreConformance, describeStoreProperties } from '@nostro-labs/store-conformance'
 import { PostgresStore, STORE_CONTRACT_VERSION } from '../src/index.js'
 import type { PostgresRlsOptions } from '../src/index.js'
-import { MIGRATIONS, SCHEMA_LISTS, quoteSchema } from '../src/schema.js'
+import { MIGRATIONS, SCHEMA_LISTS, TENANT_TABLES, quoteSchema } from '../src/schema.js'
 
 const url = process.env.NOSTRO_TEST_DATABASE_URL
 if (url === undefined && process.env.CI !== undefined) {
@@ -777,6 +777,45 @@ if (pool === undefined) {
         const large = await measure(500)
         // Statement count for 10 movements must not grow with 100x more open expectations
         expect(large).toBe(small)
+      })
+
+      it('covers every tenant table in dumpTenant / DUMP_RECORD_TYPES', async () => {
+        const { DUMP_RECORD_TYPES } = await import('@nostro-labs/nostro')
+        const tableToRecord: Record<string, string> = {
+          movements: 'movement',
+          expectations: 'expectation',
+          allocations: 'allocation',
+          exceptions: 'exception',
+          cursors: 'cursor',
+          journal_entries: 'journal_entry',
+          journal_lines: 'journal_entry',
+          events: 'event',
+          journal_period_actions: 'journal_period',
+          expectation_reference_index: 'expectation',
+          exports: 'export_batch',
+          export_batches: 'export_batch',
+          accrual_modes: 'accrual_mode',
+          event_prune_state: 'event_prune_state',
+          movement_valuations: 'movement_valuation',
+          refund_links: 'refund_link',
+          webhook_delivery_attempts: 'delivery_attempt',
+          webhook_rewinds: 'rewind',
+          account_openings: 'account_opening',
+          entities: 'entity',
+          account_entities: 'account_entity',
+          internal_transfer_links: 'internal_transfer_link',
+          api_keys: 'omitted',
+          watched_accounts: 'watched_account',
+          sync_state: 'sync_state',
+          decisions: 'decision',
+        }
+        const covered = new Set<string>(DUMP_RECORD_TYPES)
+        covered.add('omitted')
+        for (const table of TENANT_TABLES) {
+          const mapped = tableToRecord[table]
+          expect(mapped, `TENANT_TABLES.${table} has no dump mapping`).toBeDefined()
+          expect(covered.has(mapped!), `DUMP_RECORD_TYPES is missing ${mapped} for ${table}`).toBe(true)
+        }
       })
 
       it('backfills the text-memo index when upgrading a database with existing rows', async () => {

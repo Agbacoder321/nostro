@@ -163,6 +163,22 @@ describe('nostro migrate', () => {
     dbCheck.close()
   })
 
+  it('dumps a tenant to NDJSON and loads it into a fresh database, reporting omitted API keys', async () => {
+    const srcCwd = await migrated()
+    await nostro(srcCwd, ['expect', 'INV-DUMP', '--account', A, '--amount', '25', '--tenant', 'acme'])
+    await nostro(srcCwd, ['keys', 'create', '--tenant', 'acme', '--label', 'ci'])
+
+    const dumpFile = join(srcCwd, 'acme.ndjson')
+    const dumped = await nostro(srcCwd, ['dump', '--tenant', 'acme', '--output', dumpFile])
+    expect(dumped.code).toBe(0)
+
+    const dstCwd = await migrated()
+    const loaded = await nostro(dstCwd, ['load', dumpFile])
+    expect(loaded.code).toBe(0)
+    expect(loaded.stdout).toContain('Loaded tenant acme')
+    expect(loaded.stdout).toContain('Left out 1 API key(s)')
+  })
+
   it('refuses an in-memory database, which would vanish when it exits', async () => {
     for (const db of [':memory:', 'sqlite:']) {
       expect(await nostro(workspace(), ['migrate', '--db', db])).toMatchObject({
