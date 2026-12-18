@@ -118,6 +118,11 @@ export interface AllocationQuery {
   readonly expectationIds?: readonly string[]
 }
 
+export interface SumAllocationsQuery {
+  readonly tenantId: string
+  readonly expectationIds: readonly string[]
+}
+
 export interface ExceptionQuery {
   readonly tenantId: string
   /** Restrict to these ids; an empty list matches no exceptions. */
@@ -269,6 +274,8 @@ export interface StoreReader extends JournalReader {
   getSchedule(tenantId: string, id: string): Promise<Schedule | null>
   listSchedules(query: ScheduleQuery): Promise<Schedule[]>
   listAllocations(query: AllocationQuery): Promise<Allocation[]>
+  /** Sum allocated raw amounts per expectation id, computed by the store. */
+  sumAllocations(query: SumAllocationsQuery): Promise<Map<string, bigint>>
   /** The recorded decision for a movement, including exceptions and ignores. */
   getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null>
   /** Decisions in decision order, bounded by an optional time range and limit. */

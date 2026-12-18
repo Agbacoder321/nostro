@@ -16,6 +16,7 @@ import type {
   WatchedAccountRow,
   Allocation,
   AllocationQuery,
+  SumAllocationsQuery,
   CursorKey,
   DecisionQuery,
   DecisionRecord,
@@ -374,6 +375,25 @@ class MysqlReader implements StoreReader {
     return (await this.run<AllocationRow>(`SELECT * FROM ${this.s}.allocations${w} ORDER BY seq`, w.params)).map(
       toAllocation,
     )
+  }
+
+  async sumAllocations(q: SumAllocationsQuery): Promise<Map<string, bigint>> {
+    const totals = new Map<string, bigint>()
+    if (q.expectationIds.length === 0) return totals
+    for (let i = 0; i < q.expectationIds.length; i += MAX_MYSQL_BATCH_ROWS) {
+      const chunk = q.expectationIds.slice(i, i + MAX_MYSQL_BATCH_ROWS)
+      const rows = await this.run<{ expectation_id: string; total: string }>(
+        `SELECT expectation_id, CAST(SUM(amount) AS CHAR) AS total
+           FROM ${this.s}.allocations
+          WHERE tenant_id = ? AND expectation_id IN (?)
+          GROUP BY expectation_id`,
+        [q.tenantId, chunk],
+      )
+      for (const r of rows) {
+        totals.set(r.expectation_id, BigInt(r.total))
+      }
+    }
+    return totals
   }
 
   async getSchedule(tenantId: string, id: string): Promise<Schedule | null> {

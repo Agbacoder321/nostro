@@ -30,6 +30,7 @@ import type {
   WatchedAccountRow,
   Allocation,
   AllocationQuery,
+  SumAllocationsQuery,
   CursorKey,
   DecisionQuery,
   NewSchedule,
@@ -396,6 +397,22 @@ class PgReader implements StoreReader {
     return (await this.run<AllocationRow>(`SELECT * FROM ${this.s}.allocations${w} ORDER BY seq`, w.params)).map(
       toAllocation,
     )
+  }
+
+  async sumAllocations(q: SumAllocationsQuery): Promise<Map<string, bigint>> {
+    const totals = new Map<string, bigint>()
+    if (q.expectationIds.length === 0) return totals
+    const rows = await this.run<{ expectation_id: string; total: string }>(
+      `SELECT expectation_id, sum(amount)::text AS total
+         FROM ${this.s}.allocations
+        WHERE tenant_id = $1 AND expectation_id = ANY($2::text[])
+        GROUP BY expectation_id`,
+      [q.tenantId, [...q.expectationIds]],
+    )
+    for (const r of rows) {
+      totals.set(r.expectation_id, BigInt(r.total))
+    }
+    return totals
   }
 
   async getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null> {

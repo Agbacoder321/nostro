@@ -26,6 +26,7 @@ import type {
   WatchedAccountRow,
   Allocation,
   AllocationQuery,
+  SumAllocationsQuery,
   AccountEntity,
   AccountEntityQuery,
   CursorKey,
@@ -198,6 +199,14 @@ export function registerJournalFunctions(db: Database.Database): void {
     start: (): SumState => ({ net: 0n }),
     step: ((state: SumState, role: unknown, side: unknown, amount: unknown): void => {
       if (role === 'cash' || role === 'issued') addSigned(state, side, amount)
+    }) as unknown as AggregateStep,
+    result: (state: SumState): string => state.net.toString(),
+  })
+  db.aggregate('nostro_raw_sum', {
+    deterministic: true,
+    start: (): SumState => ({ net: 0n }),
+    step: ((state: SumState, amount: unknown): void => {
+      state.net += BigInt(amount as string)
     }) as unknown as AggregateStep,
     result: (state: SumState): string => state.net.toString(),
   })
@@ -614,6 +623,26 @@ w.add('tenant_id = ?', query.tenantId)
       .add('expectation_id = ?', q.expectationId)
       .in('expectation_id', q.expectationIds)
     return this.all(`SELECT * FROM allocations${w} ORDER BY seq`, w.params).map(toAllocation)
+  }
+
+  async sumAllocations(q: SumAllocationsQuery): Promise<Map<string, bigint>> {
+    const totals = new Map<string, bigint>()
+    if (q.expectationIds.length === 0) return totals
+    for (let i = 0; i < q.expectationIds.length; i += 500) {
+      const chunk = q.expectationIds.slice(i, i + 500)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = this.all(
+        `SELECT expectation_id, nostro_raw_sum(amount) AS total
+           FROM allocations
+          WHERE tenant_id = ? AND expectation_id IN (${placeholders})
+          GROUP BY expectation_id`,
+        [q.tenantId, ...chunk],
+      ) as { expectation_id: string; total: string }[]
+      for (const r of rows) {
+        totals.set(r.expectation_id, BigInt(r.total))
+      }
+    }
+    return totals
   }
 
   async getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null> {

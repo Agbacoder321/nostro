@@ -585,6 +585,24 @@ export function describeStoreConformance(name: string, makeStore: () => Store | 
         expect(allocations.every((a) => a.decision === null)).toBe(true)
       })
 
+      it('sums allocated raw amounts per expectation via sumAllocations', async () => {
+        const e1 = await expect10()
+        const e2 = await expect10()
+        const e3 = await expect10()
+        const m1 = await record({ amount: usdc('3') })
+        const m2 = await record({ amount: usdc('4') })
+        await alloc(m1.id, e1.id, usdc('3'))
+        await alloc(m2.id, e1.id, usdc('4'))
+        await alloc(m1.id, e2.id, usdc('2'))
+
+        const sums = await store.sumAllocations({ tenantId: T, expectationIds: [e1.id, e2.id, e3.id] })
+        expect(sums.get(e1.id)).toBe(usdc('7').raw)
+        expect(sums.get(e2.id)).toBe(usdc('2').raw)
+        expect(sums.has(e3.id)).toBe(false)
+        expect(await store.sumAllocations({ tenantId: T2, expectationIds: [e1.id] })).toEqual(new Map())
+        expect(await store.sumAllocations({ tenantId: T, expectationIds: [] })).toEqual(new Map())
+      })
+
       it('records and reads decision snapshots', async () => {
         const m = await record({ memo: { type: 'text', value: 'INV-DECISION' } })
         const snapshot = {

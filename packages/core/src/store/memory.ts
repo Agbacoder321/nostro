@@ -68,6 +68,7 @@ import type {
   ExportBatch,
   NewExportBatch,
   AllocationQuery,
+  SumAllocationsQuery,
   ExceptionQuery,
   ExpectationQuery,
 
@@ -395,6 +396,18 @@ abstract class MemoryReader implements StoreReader {
       out.push(a)
     }
     return out
+  }
+
+  async sumAllocations(q: SumAllocationsQuery): Promise<Map<string, bigint>> {
+    this.check()
+    const totals = new Map<string, bigint>()
+    if (q.expectationIds.length === 0) return totals
+    const ids = new Set(q.expectationIds)
+    for (const a of this.snapshot().allocations.values()) {
+      if (a.tenantId !== q.tenantId || !ids.has(a.expectationId)) continue
+      totals.set(a.expectationId, (totals.get(a.expectationId) ?? 0n) + a.amount.raw)
+    }
+    return totals
   }
 
   async getDecision(tenantId: string, movementId: string): Promise<DecisionRecord | null> {

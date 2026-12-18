@@ -720,6 +720,65 @@ if (pool === undefined) {
         }
       })
 
+      it('keeps statements per movement during reconcile() flat regardless of open expectation count', async () => {
+        const { reconcile } = await import('@nostro-labs/nostro')
+        const measure = async (openCount: number) => {
+          const store = await freshStore()
+          const schema = schemas[schemas.length - 1]!
+          const account = `G${'A'.repeat(55)}`
+          await store.transaction((tx) =>
+            tx.insertExpectations(
+              Array.from({ length: openCount }, (_, i) => ({
+                tenantId: 't',
+                reference: `INV-${i + 1}`,
+                account,
+                amount: Money.parse('10', NATIVE),
+              })),
+            ),
+          )
+          await store.transaction((tx) =>
+            tx.insertMovements(
+              Array.from({ length: 10 }, (_, i) => ({
+                tenantId: 't',
+                network: 'testnet',
+                source: 'horizon',
+                externalId: `rec-${i + 1}`,
+                account,
+                direction: 'credit' as const,
+                kind: 'transfer' as const,
+                amount: Money.parse('10', NATIVE),
+                ledger: 100 + i,
+                occurredAt: new Date('2026-10-01T00:00:00Z'),
+              })),
+            ),
+          )
+          let statements = 0
+          const meteredPool = {
+            connect: async () => {
+              const client = await pool.connect()
+              const origQuery = client.query.bind(client)
+              client.query = ((...args: unknown[]) => {
+                statements++
+                return (origQuery as (...a: unknown[]) => unknown)(...args)
+              }) as typeof client.query
+              return client
+            },
+            query: pool.query.bind(pool),
+            end: async () => undefined,
+          } as unknown as pg.Pool
+          const metered = new PostgresStore({ pool: meteredPool, schema })
+          await metered.transaction(async () => undefined)
+          statements = 0
+          await reconcile({ store: metered, tenantId: 't', limit: 10 })
+          return statements
+        }
+
+        const small = await measure(5)
+        const large = await measure(500)
+        // Statement count for 10 movements must not grow with 100x more open expectations
+        expect(large).toBe(small)
+      })
+
       it('backfills the text-memo index when upgrading a database with existing rows', async () => {
         const store = await freshStore()
         const s = `"${schemas[schemas.length - 1]!}"`
